@@ -26,3 +26,8 @@ flask_report.html
 .DS_Store
 .idea/
 .vscode/
+
+# Secrets: API keys live in .env (see .env.example). Never commit it.
+.env
+.env.*
+!.env.example

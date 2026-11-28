@@ -22,10 +22,8 @@ def temp_db():
 
 
 def test_sqlite_persistence_and_wal_mode(temp_db):
-    conn = temp_db.get_connection()
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA journal_mode;")
-    mode = cursor.fetchone()[0]
+    with temp_db.get_connection() as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
     assert mode.lower() == "wal"
 
     store = PersistentStore(temp_db)

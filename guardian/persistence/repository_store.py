@@ -89,6 +89,20 @@ class PersistentStore:
                 for row in cursor.fetchall()
             ]
 
+    def delete_repository(self, repo_id: str) -> bool:
+        """Deletes a repository; scans, findings, patches, approvals and validation
+        results cascade via foreign keys. Audit events are kept on purpose so the
+        hash chain stays intact. Returns True if a row was deleted."""
+        prefix = f"scan:{repo_id}:"
+        with self.db.get_connection() as conn:
+            cursor = conn.execute("DELETE FROM repositories WHERE repo_id = ?;", (repo_id,))
+            conn.execute(
+                "DELETE FROM cache_records WHERE substr(cache_key, 1, ?) = ?;",
+                (len(prefix), prefix),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
     # --- Scans & Findings ---
     def save_scan(self, report: ScanReport):
         with self.db.get_connection() as conn:

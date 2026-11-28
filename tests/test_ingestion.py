@@ -1,11 +1,12 @@
 """Tests for repository ingestion, commit resolution, and path traversal defenses."""
 
 import os
+import stat
 import zipfile
 import pytest
 from pathlib import Path
 from guardian.core.errors import IngestionError
-from guardian.core.models import RepositoryType
+from guardian.core.models import RepositoryInfo, RepositoryType
 from guardian.ingestion.repository import RepositoryIngestion
 
 
@@ -48,3 +49,34 @@ def test_invalid_github_url():
     ingestor = RepositoryIngestion()
     with pytest.raises(IngestionError, match="Invalid or untrusted GitHub URL"):
         ingestor.ingest_github("https://malicious.site/repo.git;rm -rf /")
+
+
+def _repo_info(source_type, local_path):
+    return RepositoryInfo(
+        repo_id="r-1", name="r", source_type=source_type, source_uri=str(local_path),
+        local_path=str(local_path), base_commit_sha="a" * 40, head_commit_sha="a" * 40,
+    )
+
+
+def test_remove_workspace_deletes_clone_inside_workdir(tmp_path):
+    ingestor = RepositoryIngestion(base_workdir=str(tmp_path / "work"))
+    clone = ingestor.base_workdir / "gh-1234abcd"
+    (clone / ".git" / "objects").mkdir(parents=True)
+    packed = clone / ".git" / "objects" / "pack.idx"
+    packed.write_text("x")
+    os.chmod(packed, stat.S_IREAD)  # git leaves pack files read-only
+
+    assert ingestor.remove_workspace(_repo_info(RepositoryType.GITHUB, clone)) is True
+    assert not clone.exists()
+
+
+def test_remove_workspace_never_touches_local_or_outside_paths(tmp_path):
+    ingestor = RepositoryIngestion(base_workdir=str(tmp_path / "work"))
+    user_dir = tmp_path / "my_project"
+    user_dir.mkdir()
+
+    assert ingestor.remove_workspace(_repo_info(RepositoryType.LOCAL, user_dir)) is False
+    # Even a GITHUB/ZIP record pointing outside the workdir is refused.
+    assert ingestor.remove_workspace(_repo_info(RepositoryType.ZIP, user_dir)) is False
+    assert ingestor.remove_workspace(_repo_info(RepositoryType.GITHUB, ingestor.base_workdir)) is False
+    assert user_dir.exists() and ingestor.base_workdir.exists()

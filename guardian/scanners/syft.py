@@ -2,12 +2,11 @@
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import List, Tuple
 from guardian.core.models import Finding, SBOMComponent, SBOMReport
-from guardian.scanners.base import BaseScanner
+from guardian.scanners.base import BaseScanner, find_tool, parse_anchore_version
 
 
 class SyftScanner(BaseScanner):
@@ -18,13 +17,14 @@ class SyftScanner(BaseScanner):
         return "syft"
 
     def is_available(self) -> bool:
-        return shutil.which("syft") is not None
+        return find_tool("syft") is not None
 
     def get_version(self) -> str:
-        if self.is_available():
+        tool = find_tool("syft")
+        if tool:
             try:
-                res = subprocess.check_output(["syft", "version"], text=True, timeout=5)
-                return res.splitlines()[0]
+                res = subprocess.check_output([tool, "version"], text=True, timeout=10)
+                return parse_anchore_version(res, "syft-cli")
             except Exception:
                 return "syft-cli"
         return "syft-fallback-v1"
@@ -32,13 +32,16 @@ class SyftScanner(BaseScanner):
     def scan(self, repo_path: Path) -> Tuple[List[Finding], List[SBOMReport]]:
         components: List[SBOMComponent] = []
 
-        if self.is_available():
+        tool = find_tool("syft")
+        if tool:
             try:
                 res = subprocess.run(
-                    ["syft", f"dir:{repo_path}", "-o", "cyclonedx-json"],
+                    [tool, f"dir:{repo_path}", "-o", "cyclonedx-json"],
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=300,
                     check=True,
                 )
                 data = json.loads(res.stdout)
@@ -62,9 +65,9 @@ class SyftScanner(BaseScanner):
                     components=components,
                 )
                 return [], [report]
-            except Exception:
+            except Exception as e:
                 # Gracefully fall back to builtin manifest parser
-                pass
+                self.last_error = f"syft failed, used fallback: {e}"
 
         # Builtin Fallback Cataloger for python/js/etc.
         components = self._fallback_catalog(repo_path)

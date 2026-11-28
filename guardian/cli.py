@@ -32,7 +32,10 @@ def main():
     # agent command
     agent_parser = subparsers.add_parser("agent", help="Run LangGraph AI patching agents")
     agent_parser.add_argument("--repo", required=True, help="Path of the repository")
-    agent_parser.add_argument("--mock-llm", action="store_true", default=True, help="Use deterministic mock LLM")
+    agent_parser.add_argument(
+        "--no-ai", action="store_true",
+        help="Do not call the AI even if an API key is set (rule-based dependency fixes only)",
+    )
 
     # server command
     server_parser = subparsers.add_parser("server", help="Launch FastAPI server and dashboard")
@@ -72,15 +75,28 @@ def main():
         runner = ScannerRunner()
         report = runner.run_scan(repo_info)
 
-        llm = LLMService(mock_mode=args.mock_llm)
-        workflow = AgentWorkflow(llm_service=llm)
+        llm = LLMService()
+        workflow = AgentWorkflow(llm_service=llm, use_ai=not args.no_ai)
+        if workflow.ai_enabled:
+            print("AI: " + ", ".join(f"{p['name']} ({p['model']})" for p in llm.status()["providers"]))
+        elif args.no_ai:
+            print("AI: switched off (--no-ai); rule-based dependency fixes only")
+        else:
+            print("AI: not configured (set GEMINI_API_KEY or DEEPSEEK_API_KEY in .env); rule-based fixes only")
         state = workflow.run(AgentWorkflowState(repo_info=repo_info, findings=report.findings))
 
         print(f"Agent Workflow Finished: {state.workflow_status}")
-        print(f"Cases processed: {len(state.cases)}")
-        print(f"Patches generated: {len(state.patches)}")
+        print(f"Cases processed: {len(state.cases)} | Patches passing the Gatekeeper: "
+              f"{sum(1 for g in state.gatekeeper_results.values() if g.passed)}")
+        if state.ai_enabled:
+            print(f"AI model: {state.model_used} | tokens: {state.token_usage['total_tokens']}")
+        for case in state.cases:
+            reason = f" - {case.status_reason}" if case.status_reason else ""
+            print(f"  [{case.status.value}] {case.case_id} ({case.kind.value}){reason}")
         for cid, p in state.patches.items():
-            print(f"--- Patch for {cid} (SHA: {p.patch_hash[:12]}) ---")
+            gk = state.gatekeeper_results.get(cid)
+            print(f"--- Patch for {cid} (SHA: {p.patch_hash[:12]}, by {p.generated_by}, "
+                  f"gatekeeper {'passed' if gk and gk.passed else 'REJECTED'}) ---")
             print(p.diff_content)
 
     elif args.command == "server":

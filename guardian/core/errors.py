@@ -31,3 +31,11 @@ class SandboxError(GuardianError):
 
 class PersistenceError(GuardianError):
     """Raised on database or storage failures."""
+
+
+class LLMError(GuardianError):
+    """Raised when no configured AI provider returned a valid reply."""
+
+
+class RemediationError(GuardianError):
+    """Raised when a deterministic fix cannot be produced."""

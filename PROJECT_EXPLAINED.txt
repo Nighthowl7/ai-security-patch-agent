@@ -1,0 +1,292 @@
+GUARDIAN: AI SECURITY PATCH AGENT
+What this project is and how it works, in plain English
+===========================================================================
+
+1. WHAT THE PROJECT IS
+---------------------------------------------------------------------------
+Guardian is a program that checks a software project for security
+problems, decides how serious each problem is, and suggests code changes
+(called patches) that fix them. A person must approve a patch before
+Guardian tests it, and Guardian never merges or deploys a patch on its own.
+
+The project being checked is called a "repository" (or "repo"). A
+repository is a folder of source code that is tracked with Git, the
+version control tool most software teams use.
+
+Guardian can be used in three ways:
+  - As a command-line tool (you type commands in a terminal).
+  - As a web server with an HTTP API (other programs send it requests).
+  - Through a web dashboard in the browser (served by that same server).
+
+
+2. THE PROBLEM IT TRIES TO SOLVE
+---------------------------------------------------------------------------
+Modern software is built on top of many third-party packages (libraries
+written by other people). These packages sometimes contain security flaws.
+When a flaw becomes publicly known, it is usually given an identifier such
+as "CVE-2020-14343". CVE stands for "Common Vulnerabilities and Exposures".
+
+Security tools can list these flaws automatically, but they usually produce
+long lists with many low-importance entries. Teams then have to decide by
+hand which ones matter, figure out how to fix them, and check that the fix
+does not break anything. Guardian automates as much of that work as is
+safe, while keeping a human in charge of the decision to apply a fix.
+
+
+3. THE STEPS GUARDIAN GOES THROUGH
+---------------------------------------------------------------------------
+Step 1: Add a repository
+  You give Guardian one of:
+    - a path to a folder on your computer,
+    - a GitHub web address (Guardian downloads a copy with "git clone"),
+    - a ZIP file (Guardian unpacks it into its own work folder, checking
+      that no file inside it tries to escape that folder).
+  Guardian records the repository and two Git commit IDs: the current one
+  ("head") and the one before it ("base"). A commit ID is a 40-character
+  code that identifies one exact version of the code.
+
+Step 2: Scan for problems
+  Guardian runs four separate security tools on the repository:
+    - Syft: lists every package the project uses. This list is called an
+      SBOM, short for "Software Bill of Materials".
+    - OSV-Scanner: checks the packages against Google's OSV database of
+      known flaws.
+    - Grype: checks the packages against Anchore's database of known flaws.
+    - zizmor: checks GitHub Actions workflow files (the files that tell
+      GitHub how to build and test the project automatically) for unsafe
+      settings, for example using an outside action without pinning it to
+      an exact version.
+  If a tool is not installed, Guardian uses a much simpler built-in check
+  instead, which only recognises a small number of known problems.
+
+  Guardian only scans files that are actually part of the repository. Files
+  and folders that Git is told to ignore (listed in the .gitignore file),
+  such as a local ".venv" Python environment or a "node_modules" folder,
+  are skipped.
+
+  Each problem found is called a "finding". If two tools report the same
+  flaw in the same package version, Guardian keeps one finding and records
+  all the places it was found. For a dependency finding, the tools also
+  report which newer version of the package fixes the flaw.
+
+Step 3: Score each finding
+  Guardian gives every finding a risk score from 0 to 100. The score is
+  built from these parts:
+    - Severity: how bad the flaw is in general (up to 40 points). This
+      comes from the CVSS score where available. CVSS is the standard
+      0-to-10 rating used for security flaws.
+    - Known exploitation: +25 points if the flaw is on the CISA KEV list.
+      CISA is the U.S. Cybersecurity and Infrastructure Security Agency;
+      KEV ("Known Exploited Vulnerabilities") is its public list of flaws
+      that attackers are known to be using.
+    - Likelihood of exploitation: up to +20 points from the EPSS score.
+      EPSS, published by the organisation FIRST, estimates the chance that
+      a flaw will be exploited in the next 30 days.
+    - Exposure: the severity points are reduced for packages the project
+      does not use directly (multiplied by 0.75) and for packages used
+      only for development or testing (multiplied by 0.40).
+    - Usage in the code: +15 points if the project's source code imports
+      the affected package.
+    - New in this change: +5 points if the flaw was introduced by the
+      latest commit.
+
+  The KEV list and EPSS scores are downloaded from CISA and FIRST and
+  saved in Guardian's database for 24 hours. If they cannot be downloaded
+  and nothing is saved, Guardian shows "Unknown" for that flaw and adds no
+  points; it never guesses. Every report says where the data came from and
+  when it was downloaded.
+
+Step 4: Apply the policy
+  Each finding then gets one of three verdicts:
+    - BLOCK: the change should not be merged. This happens when the score
+      is 70 or more, when the flaw is on the KEV list and the package is
+      used directly, or when a critical flaw was introduced by the latest
+      commit.
+    - REVIEW: a person should look at it. This happens when the score is
+      35 or more, the severity is critical or high, the finding is new, or
+      a medium/high flaw affects a package the code imports.
+    - ALLOW: no action needed. Critical findings are never given ALLOW
+      unless they are already fixed.
+  The whole scan gets the strictest verdict of any of its findings. The
+  70 and 35 limits can be changed in the settings.
+
+Step 5: Propose fixes
+  Guardian groups the findings by package (each group is a "case"). There
+  are two kinds of case:
+    - Dependency cases: a package version has a known flaw. These are fixed
+      by rules, without AI.
+    - Code cases: something in the project's own files must change, for
+      example a workflow file. Only the AI can write these changes.
+
+  Each case goes through these steps, called agents:
+    1. Lead: sorts the cases so the riskiest ones are handled first.
+       Fixed rules, not AI.
+    2. Investigator (AI): reads the relevant lines of the affected files
+       and explains the cause of the problem. It is also asked for the
+       strongest reason the finding might be harmless. It never runs code.
+    3. Verifier (AI): a second, separate AI request that checks the
+       Investigator's explanation and decides whether a fix is justified.
+       If not, the Investigator tries again, up to a limit.
+    4. Fixer:
+         - For a dependency case, Guardian edits the project's package
+           list (requirements.txt, pyproject.toml or package.json) to the
+           lowest package version that fixes every reported flaw. That
+           version comes from the scanners' data. If the package is only
+           installed because another package needs it, Guardian adds a
+           line that sets a minimum version for it. Guardian warns when the
+           upgrade is a major version jump, when it had to remove an upper
+           version limit, or when a lock file also needs updating.
+         - For a code case, the AI writes the change.
+       The patch is written in "unified diff" format, the standard text
+       format that shows which lines to remove and add. Guardian computes a
+       SHA-256 fingerprint of the patch text. Any change to the patch, even
+       one character, changes this fingerprint.
+    5. Gatekeeper: fixed rules (not AI) check every patch. It reads the
+       file names from the patch itself, and they must match the list of
+       files the patch claims to change. The patch must not touch files
+       outside the repository or protected files such as ".env",
+       "credentials.json", Guardian's database or deployment workflows. It
+       must not be a binary patch, and it must apply cleanly to the current
+       files (Guardian checks this with a trial run that changes nothing).
+       The AI cannot override these rules.
+
+  The AI used is Google Gemini (DeepSeek can also be configured). Every AI
+  answer must match an exact expected format; if it does not, Guardian
+  tells the AI what was wrong and asks again. If the AI still fails, the
+  case is marked FAILED with the error message. Guardian records how many
+  AI tokens each run used.
+
+  Without an AI key, the Investigator and Verifier steps are skipped and
+  marked as not performed. Dependency cases still get their rule-based
+  fix, and code cases are marked SKIPPED with the reason.
+
+  Every case ends with a status and, where useful, a reason:
+  GATEKEEPER_PASSED, GATEKEEPER_FAILED, REJECTED (by the Verifier),
+  NO_FIX_AVAILABLE (for example, no fixed version has been released),
+  SKIPPED or FAILED.
+
+Step 6: A person approves or rejects the patch
+  For every patch that passes the Gatekeeper, Guardian creates an approval
+  request. A person can approve it, reject it, accept the risk without
+  fixing it, or later revoke an approval. An approval is tied to the
+  repository, both commit IDs and the patch fingerprint. If any of those
+  change, or the approval is more than 24 hours old, it is no longer
+  valid.
+
+Step 7: Test the patch
+  Only with a valid approval, Guardian:
+    - makes two temporary copies of the repository, one unchanged
+      ("baseline") and one with the patch applied ("candidate"),
+    - runs the project's tests on both copies,
+    - scans the patched copy again to check whether the flaw is gone.
+  The result reports "tests passed" and "security fix verified" as two
+  separate answers, because passing tests do not prove a flaw is fixed.
+  The patch counts as verified only when both are true.
+
+Step 8: Record and report
+  Guardian stores repositories, scans, findings, patches, approvals and
+  test results in a SQLite database file (guardian.db). It also keeps an
+  audit log: a list of every important action. Each audit entry contains
+  a fingerprint of the entry before it, so editing or deleting an old
+  entry breaks the chain and can be detected. Guardian can also produce
+  scan reports as HTML or JSON, and text for a GitHub pull request comment.
+
+
+4. HOW TO RUN IT
+---------------------------------------------------------------------------
+First, put your settings in a file named .env in the project folder.
+Copy .env.example to .env and fill in at least GEMINI_API_KEY. Git ignores
+.env, so the key is never committed. Restart the server after changing it.
+
+From the project folder, using the project's Python environment:
+
+  Start the server and dashboard:
+    .venv\Scripts\python.exe -m guardian.cli server --host 127.0.0.1 --port 8000
+  Then open http://127.0.0.1:8000/ in a browser.
+
+  Scan a folder from the command line:
+    .venv\Scripts\python.exe -m guardian.cli scan --repo D:\path\to\project
+
+  Save the scan as an HTML report:
+    .venv\Scripts\python.exe -m guardian.cli scan --repo D:\path\to\project --format html --output report.html
+
+  Run the agents on a folder (uses AI if a key is set):
+    .venv\Scripts\python.exe -m guardian.cli agent --repo D:\path\to\project
+
+  The same without AI (rule-based dependency fixes only):
+    .venv\Scripts\python.exe -m guardian.cli agent --repo D:\path\to\project --no-ai
+
+  Run the automated tests (no AI calls, no downloads):
+    set PYTHONPATH=.
+    .venv\Scripts\python.exe -m pytest tests
+
+  Also run the tests that use the real AI and real downloads:
+    set GUARDIAN_LIVE_TESTS=1
+    .venv\Scripts\python.exe -m pytest tests -m live
+
+  With Docker:
+    docker-compose up --build -d
+
+To get full scan results, install the Syft, Grype and OSV-Scanner programs
+and make sure they are on your PATH (on Windows: scoop install syft grype
+osv-scanner). zizmor is installed from requirements.txt.
+
+
+5. WHAT YOU SEE ON THE DASHBOARD
+---------------------------------------------------------------------------
+  - Repositories: add a repository, start a scan, or delete a repository.
+    Deleting removes Guardian's records for it. For GitHub and ZIP
+    repositories it also deletes Guardian's downloaded copy. It never
+    deletes your own folders.
+  - Findings: the results of the latest scan, with severity filters. The
+    KEV column shows "Exploited", "No", or "Unknown" when the data could not
+    be downloaded. This tab also shows which AI is configured, a "Use AI"
+    switch, and the button that starts the patch pipeline.
+  - SBOM: the list of packages the project uses.
+  - Agents: a table of every case with its type, status and reason, and
+    each patch with who wrote it (rules or which AI model), whether the AI
+    reviewed it, the Gatekeeper result, warnings, and the diff.
+  - Audit: the audit log.
+
+
+6. LIMITATIONS YOU SHOULD KNOW ABOUT
+---------------------------------------------------------------------------
+  - By default the tests in Step 7 run directly on your computer, not in a
+    container. The environment is stripped of passwords and keys, but the
+    repository's test code is still executed on the host. Real isolation
+    (no network, limited memory, non-root user) only happens when Docker
+    is installed and GUARDIAN_USE_DOCKER=true is set. Only approve patches
+    for repositories you trust unless Docker mode is on.
+
+  - The API has no login or access control. Anyone who can reach the
+    server can add repositories, run scans and approve patches. The
+    approver's name is just text that the caller provides. Keep the
+    server bound to 127.0.0.1 (your own computer only).
+
+  - Approval requests and agent results are only kept in memory. They are
+    lost when the server restarts. Scans are saved to the database, but
+    the "get scan" and report pages only look in memory, so after a
+    restart old scan results cannot be opened through the API.
+
+  - AI-written patches can contain details that look right but are wrong,
+    for example an invented commit ID when pinning a GitHub action to an
+    exact version. The Gatekeeper checks the structure and scope of a
+    patch, not whether its content is correct. Human review and the
+    sandbox test are the remaining checks.
+
+  - Each AI step takes several seconds to about a minute, so a run with
+    many cases can take several minutes.
+
+  - Indirect npm dependencies are reported but not fixed automatically,
+    and lock files are flagged but not regenerated.
+
+  - The GitHub integration only builds the text of a pull request comment
+    and status. It does not send anything to GitHub.
+
+  - Without Syft, Grype and OSV-Scanner installed, the built-in checks
+    find far fewer problems.
+
+  - Skipping ignored files means flaws in packages that are installed
+    locally but not listed in a tracked file are only found if a scanner
+    resolves them from the listed packages. Committing a lock file that
+    lists exact versions gives the most complete results.

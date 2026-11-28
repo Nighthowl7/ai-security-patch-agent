@@ -1,0 +1,436 @@
+GUARDIAN CODEBASE GUIDE
+How the code is organised, what each file does, and how data flows
+===========================================================================
+Read PROJECT_EXPLAINED.txt first for what the program does. This file
+explains where each part lives in the code.
+
+Language: Python. Main libraries: FastAPI (web API), Uvicorn (web server),
+Pydantic (typed data models and validation of AI replies), LangGraph
+(agent workflow), Requests (HTTP calls to AI and threat-data services),
+python-dotenv (.env loading), packaging (version comparison), SQLite
+(built-in database), pytest (tests).
+
+
+1. FOLDER LAYOUT
+---------------------------------------------------------------------------
+guardian/                  The application code.
+  cli.py                   Command-line entry point.
+  core/                    Settings, data models, errors, repo file listing.
+  ingestion/               Adding repositories (local folder, GitHub, ZIP).
+  scanners/                Running the security tools and merging results.
+  risk/                    Risk score, live exploit data, BLOCK/REVIEW/ALLOW.
+  remediation/             Rule-based dependency fixes and diff utilities.
+  agents/                  The LangGraph agent pipeline and the AI client.
+    nodes/                 One file per agent step.
+  validation/              Human approval, test sandbox, final check.
+  persistence/             SQLite database, audit log, cache.
+  integrations/            Report and GitHub comment generation.
+  api/app.py               Web API and the dashboard page.
+tests/                     Automated tests (pytest).
+scripts/backup_db.py       Copies guardian.db to a backup folder.
+.github/workflows/ci.yml   Runs the tests on GitHub for Python 3.10-3.12.
+Dockerfile                 Container image with the scanner tools installed.
+docker-compose.yml         Runs that container with a saved data volume.
+requirements.txt           Python packages to install.
+.env.example               Every setting name; copy to .env (ignored by Git).
+guardian.db                The local database (created on first run).
+
+
+2. HOW A REQUEST FLOWS THROUGH THE CODE
+---------------------------------------------------------------------------
+Adding and scanning a repository through the API:
+
+  POST /api/repositories           api/app.py: add_repository()
+    -> RepositoryIngestion          ingestion/repository.py
+       .ingest_local / .ingest_github / .ingest_zip
+    -> returns a RepositoryInfo     core/models.py
+    -> PersistentStore.save_repository   persistence/repository_store.py
+    -> AuditLogger.record_event("REPOSITORY_ADDED")   persistence/audit.py
+
+  POST /api/scans?repo_id=...      api/app.py: trigger_scan()
+    -> ScannerRunner.run_scan       scanners/runner.py
+         1. _create_scan_view: copies the files Git does not ignore
+            (core/repo_files.list_git_files) into a temporary folder.
+         2. Runs each scanner (Syft, OSV, Grype, zizmor) on that folder.
+         3. _deduplicate_findings: merges repeated findings.
+         4. _merge_sboms: combines the package lists.
+         5. _enrich_findings_with_codebase: marks packages imported by
+            the code and whether each package is direct, transitive or dev.
+         6. _classify_diff_findings: marks findings INTRODUCED, EXISTING
+            or FIXED (only when base findings are supplied).
+         7. RiskEngine.evaluate_findings       risk/engine.py
+              -> ThreatIntelService.lookup     risk/threat_intel.py
+                 (CISA KEV + FIRST EPSS, cached in SQLite)
+         8. PolicyEngine.evaluate_report       risk/policy.py
+         9. Deletes the temporary folder.
+    -> PersistentStore.save_scan, cache, audit event "SCAN_COMPLETED"
+
+Running the agents, approving, validating:
+
+  POST /api/agents/run?scan_id=...&use_ai=true|false
+                                    api/app.py: run_agent_workflow()
+    -> AgentWorkflow(LLMService(), use_ai).run    agents/graph.py
+    -> for each patch that passed the Gatekeeper:
+       ApprovalService.create_request      validation/approval.py
+
+  POST /api/approvals/{id}/decision api/app.py: approval_decision()
+    -> ApprovalService.approve / reject / accept_risk / revoke
+
+  POST /api/validation/run         api/app.py: run_validation_gate()
+    -> DeterministicVerificationGate.verify_patch   validation/gate.py
+         1. ApprovalService.check_validity (stops here if invalid)
+         2. SandboxRunner.validate_patch            validation/sandbox.py
+         3. ScannerRunner.run_scan on a patched copy
+         4. Returns VerificationGateResult
+
+
+3. FILE BY FILE
+---------------------------------------------------------------------------
+
+guardian/cli.py
+  Three commands built with argparse:
+    scan    Adds a repository, scans it, prints text/JSON/HTML.
+    agent   Adds a local repository, scans it, runs the agents, prints the
+            AI provider in use, each case's status and reason, and each
+            patch with who wrote it and the Gatekeeper result. Uses AI when
+            a key is configured; --no-ai switches it off.
+    server  Starts Uvicorn with guardian.api.app:app.
+
+guardian/core/config.py
+  Loads .env from the project root or the current folder (python-dotenv,
+  override=False, so real environment variables win), then builds one
+  GuardianConfig object named "config". Settings read from the
+  environment:
+    GUARDIAN_DB_PATH, GUARDIAN_WORKDIR
+    GUARDIAN_BLOCK_THRESHOLD (70), GUARDIAN_REVIEW_THRESHOLD (35)
+    GEMINI_API_KEY, GUARDIAN_FALLBACK_MODEL (gemini-3.5-flash),
+    GUARDIAN_GEMINI_THINKING_LEVEL (low)
+    DEEPSEEK_API_KEY, GUARDIAN_PRIMARY_MODEL (deepseek-chat)
+    GUARDIAN_THREAT_INTEL (online/offline), GUARDIAN_SANDBOX_IMAGE
+  Fixed values: AI timeout 120 s, 2 attempts per provider, token budget
+  200000 per run, threat-data refresh 24 hours, sandbox timeout 180 s,
+  approval validity 24 hours. Because the config is created at import
+  time, environment variables must be set before any guardian module is
+  imported (tests/conftest.py relies on this).
+
+guardian/core/models.py
+  Pydantic models used everywhere:
+    Severity, FindingStatus (INTRODUCED/EXISTING/FIXED),
+    PolicyVerdict (BLOCK/REVIEW/ALLOW), RepositoryType (LOCAL/GITHUB/ZIP)
+    RepositoryInfo    repo_id, name, source, local_path, commit IDs, branch
+    Finding           one problem: title, severity, CVE, package, version,
+                      ecosystem, file, line, scanner, fixed_version, KEV,
+                      EPSS, exposure, risk score, verdict, reasons, and an
+                      "evidence" dictionary (locations, threat_intel, ...)
+    SBOMComponent / SBOMReport   the package list
+    ScannerStatus     whether each tool ran, its version, errors, time
+    ScanReport        findings, SBOM, statuses, verdict, started_at,
+                      completed_at, and threat_intel (data source summary)
+
+guardian/core/errors.py
+  Exception classes: IngestionError, ScannerError, PolicyError,
+  GatekeeperError, ApprovalError, SandboxError, PersistenceError,
+  LLMError (no AI provider produced a valid reply), RemediationError
+  (no safe automatic fix exists; the message is the reason).
+
+guardian/core/repo_files.py
+  list_git_files   "git ls-files --cached --others --exclude-standard":
+                   tracked files plus new files that are not ignored. Runs
+                   git with core.fsmonitor=false, because a repository's
+                   own Git settings could otherwise make Git run a command.
+                   Returns None for a folder that is not a Git repository.
+  list_repo_files  Same, but walks the folder (skipping .git, .venv,
+                   node_modules and similar) when Git is not available.
+
+guardian/ingestion/repository.py   class RepositoryIngestion
+  ingest_local    Uses the folder in place. If it is not a Git repository,
+                  runs "git init" and makes a first commit so commit IDs
+                  exist. repo_id looks like "local-1a2b3c4d".
+  ingest_github   Only accepts github.com addresses. Clones with
+                  "git clone --depth 50" into GUARDIAN_WORKDIR/gh-xxxxxxxx.
+  ingest_zip      Checks every ZIP entry for "../" style paths (Zip Slip),
+                  then unpacks into GUARDIAN_WORKDIR/zip-xxxxxxxx.
+  remove_workspace  Deletes the clone or unpacked copy of a GITHUB or ZIP
+                  repository; refuses LOCAL repositories and any path not
+                  directly inside GUARDIAN_WORKDIR.
+
+guardian/scanners/base.py, syft.py, osv.py, grype.py, zizmor.py
+  BaseScanner is the interface (name, is_available, get_version, scan).
+  Each scanner runs its command-line tool and converts the JSON output to
+  Finding objects (Syft produces only the SBOM). Each has a limited
+  built-in fallback used when the tool is not installed. find_tool locates
+  a tool on PATH or next to the Python executable; relative_path makes
+  tool paths relative to the repository.
+
+guardian/scanners/runner.py    class ScannerRunner
+  run_scan                Creates the scan view, calls _run_scan_on, and
+                          always deletes the scan view (with retries,
+                          because Windows can briefly lock a folder).
+  _create_scan_view       Copies the files from list_git_files into a
+                          temporary folder, skipping symbolic links and
+                          anything that resolves outside the repository.
+                          Non-Git folders are scanned in place.
+  _deduplicate_findings   Findings with a package and a CVE are merged
+                          when package, version and CVE match; the file
+                          paths go into evidence["locations"]. Other
+                          findings are merged only when file and line match.
+  _enrich_findings_with_codebase, _classify_diff_findings  as in section 2.
+  The RiskEngine is created with a ThreatIntelService, and the scan's
+  threat-data summary is stored in ScanReport.threat_intel.
+
+guardian/risk/threat_intel.py   class ThreatIntelService
+  lookup(cve_ids) returns, per CVE, {"kev": True/False/None,
+  "epss": float/None, "percentile": float/None}, plus a summary with the
+  status of each source: live (just downloaded), cached, stale (old copy
+  used because the download failed), partial, or unavailable.
+    _ensure_kev   Downloads the CISA KEV JSON feed when the cached copy is
+                  older than 24 hours and stores every CVE in kev_entries.
+    _ensure_epss  Looks up EPSS for the CVEs that are not cached, from the
+                  FIRST API in batches of 100, and caches each answer
+                  (including "no score").
+  Mode "offline" never downloads; it still uses whatever is cached. None
+  means unknown; nothing is guessed.
+
+guardian/risk/engine.py        class RiskEngine
+  apply_threat_intel fills kev_status / epss_score from the
+  ThreatIntelService and records evidence["threat_intel"].
+  score_finding computes the 0-100 score; unknown EPSS adds 0.
+  evaluate_findings scores and sorts findings: highest score first, then
+  severity, then ID, so the order is the same every run.
+
+guardian/risk/policy.py        class PolicyEngine
+  evaluate_finding   FIXED -> ALLOW. Then BLOCK rules (score >= block
+                     threshold; KEV and direct; critical and introduced).
+                     Then REVIEW rules (score >= review threshold; critical;
+                     high; introduced; medium/high with usage in code).
+                     Otherwise ALLOW. Every verdict stores its reasons.
+  evaluate_report    BLOCK if any finding is BLOCK, else REVIEW if any is
+                     REVIEW, else ALLOW.
+
+guardian/remediation/dependency_fixer.py
+  plan_dependency_fix(repo_path, findings) returns a DependencyFix (diff,
+  files, explanation, warnings, resolved and unresolved CVE IDs) or raises
+  RemediationError with the reason.
+    choose_target_version   For each CVE, the scanner's fixed version (if
+                            newer than the installed one); the target is
+                            the highest of these, i.e. the lowest single
+                            version that fixes all of them.
+    PyPI: requirements*.txt / constraints*.txt lines (keeps comments,
+    extras, markers, line endings; "==" stays a pin, otherwise ">=";
+    upper bounds that exclude the target are removed with a warning;
+    hash-pinned files are refused), pyproject.toml (PEP 621 strings and
+    Poetry dependency tables, keeping ^ and ~ prefixes).
+    npm: package.json dependency sections, keeping ^ / ~ / >= prefixes.
+    Not declared anywhere: PyPI gets a "package>=target" line added to a
+    requirements file; npm is refused (needs an "overrides" entry).
+    Warnings: major version jump, removed bounds, lock files not updated.
+
+guardian/remediation/diff.py
+  make_unified_diff     Diff with a/ b/ prefixes; keeps the file's line
+                        endings and marks a missing final newline.
+  parse_diff_paths      Every path a diff touches, from ---/+++ headers and
+                        git rename/copy lines. Skips hunk bodies using the
+                        @@ line counts, so a removed line beginning with
+                        "-- " is not mistaken for a header.
+  match_line_endings    Rewrites an AI diff's hunk lines to each target
+                        file's line endings (AI diffs use LF; Windows files
+                        are often CRLF).
+  has_binary_patch      Detects binary patches.
+
+guardian/agents/llm_service.py  class LLMService
+  The AI client. Providers are enabled only when their key is set:
+  DeepSeek first (if configured), then Gemini. There is no mock mode.
+  invoke_structured(system, user, response_model) adds the model's JSON
+  Schema to the prompt, sends the request, and validates the reply with
+  Pydantic. An invalid reply is sent back with the validation error and
+  retried (llm_max_attempts per provider). Rate limits and server errors
+  are retried with a short wait; bad keys and unknown models fail that
+  provider immediately. If every provider fails, LLMError is raised with
+  each provider's error. The Gemini key is sent in a header (not the URL)
+  so it never appears in logs or errors. Gemini's thinking level is set
+  from config and dropped automatically if a model rejects it.
+  usage holds real token counts from the responses (Gemini's total
+  includes thinking tokens); calls records every attempt; last_model is
+  "provider:model" of the last successful reply. status() lists providers
+  and models, never keys. LLMService.disabled() has no providers.
+  endpoints= lets you override provider URLs (e.g. a proxy).
+
+guardian/agents/state.py
+  CaseStatus: PENDING, INVESTIGATING, VERIFIED, REJECTED,
+  PATCH_GENERATED, GATEKEEPER_PASSED, GATEKEEPER_FAILED,
+  NO_FIX_AVAILABLE, SKIPPED, FAILED.
+  CaseKind: dependency (rule-based fix) or code (AI-written change).
+  CaseItem has kind, status and status_reason. PatchProposal has
+  generated_by ("rules" or "ai:provider:model") and ai_reviewed.
+  AgentWorkflowState holds everything passed between steps, including
+  ai_enabled, case_failed, model_used and token_usage.
+  InvestigatorReply, VerifierReply, CodeFixReply are the exact shapes the
+  AI must reply with.
+
+guardian/agents/graph.py       class AgentWorkflow(llm_service, use_ai)
+  ai_enabled = use_ai and the LLMService has a provider. Routes per case:
+    AI on:   investigator -> verifier -> fixer -> gatekeeper
+    AI off:  fixer -> gatekeeper
+    investigator/verifier failure -> next case (case is FAILED)
+    verifier rejects -> retry investigator up to max_retries, then next
+    fixer produced no patch -> next case (NO_FIX_AVAILABLE or SKIPPED)
+    gatekeeper rejects -> retry the fixer only for AI-written code
+                          patches (a rule-based patch would be identical)
+  run() sets a recursion limit based on the number of findings and copies
+  real token usage and the model name into the result.
+
+guardian/agents/nodes/lead.py
+  Groups findings by package name (or file path), sets each case's
+  priority to its highest risk score and its kind, sorts by priority.
+
+guardian/agents/nodes/investigator.py
+  collect_snippets reads about 10 lines around each reported location
+  after checking the file is inside the repository. The AI is told that
+  snippets are untrusted data. Evidence records source "ai:provider:model".
+
+guardian/agents/nodes/verifier.py
+  Independent AI review; approved_for_fix decides the next step. A
+  rejection is stored as the case's status_reason.
+
+guardian/agents/nodes/fixer.py
+  Dependency case: plan_dependency_fix (rules). Code case: AI
+  CodeFixReply with the affected files' contents (and the Gatekeeper's
+  previous objections on a retry), then match_line_endings. Code case
+  without AI: SKIPPED with the reason. Hashes the diff with SHA-256.
+
+guardian/agents/nodes/gatekeeper.py
+  check_patch(patch, repo_root, head_sha, evidence) returns the list of
+  violations. Rules: non-empty; unified diff; no binary patch; paths read
+  from the diff must equal modified_files exactly; no absolute paths or
+  "..", nothing resolving outside the repository; no protected files
+  (.env and .env.*, credentials.json, guardian.db*, .git/, deployment and
+  release workflows; .env.example is allowed); modified files must exist;
+  "patch --binary --dry-run -p1" must succeed; evidence files exist; head
+  commit ID is 40 hex characters.
+
+guardian/validation/approval.py   class ApprovalService
+  Keeps ApprovalRecord objects in memory. check_validity requires
+  APPROVED or RISK_ACCEPTED, not expired, not revoked, and an exact match
+  of the patch hash and both commit IDs.
+
+guardian/validation/sandbox.py    class SandboxRunner
+  validate_patch copies the repository twice (skipping .git, __pycache__
+  and .venv), applies the patch to one copy with "patch --binary -p1"
+  (the diff is written as exact bytes so line endings are preserved),
+  runs the tests in both, and deletes the copies.
+  Docker mode (GUARDIAN_USE_DOCKER=true and Docker running): container as
+  user 1000, no network, memory/CPU limits.
+  Default mode: "<current python> -m pytest <first test_*.py>" on the host
+  with an environment of only PATH, HOME, LANG, PYTHONPATH and, on
+  Windows, SYSTEMROOT. This removes secrets but is not real isolation.
+
+guardian/validation/gate.py       class DeterministicVerificationGate
+  verify_patch checks the approval first and stops if it is invalid, then
+  runs the sandbox, then rescans a patched copy. verified is True only
+  when tests passed AND the rescan finds no remaining finding for the
+  patched package.
+
+guardian/persistence/database.py  class DatabaseManager
+  SQLite with WAL mode and foreign keys. get_connection returns a
+  connection that commits and closes at the end of a "with" block.
+  Tables: repositories, scans, findings, evidence_packets, agent_states,
+  patches, approvals, validation_results, audit_events, cache_records,
+  token_budgets, kev_entries, epss_scores, threat_intel_meta. Deleting a
+  repository cascades to its scans, findings, patches, approvals and
+  validation results.
+
+guardian/persistence/repository_store.py   class PersistentStore
+  Typed save/get/list/delete functions. delete_repository also removes
+  the repository's cache entries; audit events are kept.
+
+guardian/persistence/audit.py     class AuditLogger
+  event_hash = SHA-256 of "previous hash | type | time | payload".
+  verify_chain_integrity recomputes every hash; /healthz reports it.
+
+guardian/persistence/cache.py     class CacheAndBudgetManager
+  store_cached_scan saves scans under "scan:<repo_id>:<commit>".
+  get_cached_scan and check_and_update_budget are not called yet (the
+  per-run token budget is enforced inside LLMService instead).
+
+guardian/integrations/reports.py  class ReportGenerator
+  JSON and HTML reports. The HTML report shows the exploit-data source
+  line and "Unknown" for KEV when the data was unavailable.
+
+guardian/integrations/github.py   class GitHubIntegration
+  Builds a commit status and a Markdown PR comment. Sends nothing.
+
+guardian/api/app.py
+  Creates the FastAPI app and shared objects at import time, plus
+  in-memory dictionaries (repositories, scans, agent_states,
+  verification_results). Routes:
+    GET    /healthz                        health and audit-chain status
+    GET    /api/ai/status                  providers and models (no keys)
+    POST   /api/repositories               add a repository
+    GET    /api/repositories               list repositories
+    DELETE /api/repositories/{repo_id}     delete a repository and its data
+    POST   /api/scans?repo_id=             run a scan
+    GET    /api/scans/{scan_id}            get a scan (memory only)
+    GET    /api/scans/{scan_id}/findings   filter by severity, status, risk
+    POST   /api/agents/run?scan_id=&use_ai=   run the agents; returns cases
+                                           (kind, status, reason), patches,
+                                           Gatekeeper results, evidence,
+                                           verification, model, tokens
+    POST   /api/approvals/{id}/decision    APPROVE, REJECT, RISK_ACCEPT,
+                                           REVOKE
+    POST   /api/validation/run             run the verification gate
+    GET    /api/audit                      last 100 audit events
+    GET    /api/reports/{scan_id}/html|json
+    GET    / and /dashboard                the dashboard page
+    GET    /docs                           automatic API docs (FastAPI)
+  The dashboard is one HTML page stored as a string in serve_dashboard().
+  It loads React, ReactDOM, Babel and Tailwind CSS from public CDNs. It
+  shows the configured AI, a "Use AI" switch, a case table and patch cards.
+  There is no authentication on any route.
+
+
+4. TESTS
+---------------------------------------------------------------------------
+Run: PYTHONPATH=. pytest tests      (about 2 minutes; most of the time is
+                                     spent running the real scanner tools)
+
+conftest.py sets, before any Guardian import: a temporary GUARDIAN_DB_PATH,
+empty AI keys and GUARDIAN_THREAT_INTEL=offline, so normal runs use
+Guardian's real no-AI and offline modes and never spend AI credit or need
+the network. Tests marked @pytest.mark.live are skipped unless
+GUARDIAN_LIVE_TESTS=1, in which case .env keys and live downloads are used.
+
+  test_ingestion.py              local, ZIP, Zip Slip, GitHub URL checks,
+                                 workspace removal safety.
+  test_scanners.py               each scanner, diff classification,
+                                 de-duplication, ignored-file skipping.
+  test_risk_and_policy.py        scoring, verdicts, cached and unavailable
+                                 threat data; live KEV/EPSS download (live).
+  test_remediation.py            dependency fixer cases, no-fix reasons,
+                                 diff parsing, line endings, patch apply.
+  test_llm_service.py            no-provider errors, reply validation,
+                                 unreachable provider, token budget.
+  test_langgraph_agents.py       Lead, Gatekeeper rules (including attempts
+                                 to sneak in extra or protected files),
+                                 rule-based pipeline, AI failure reporting,
+                                 real AI pipeline (live).
+  test_approval_and_validation.py   approval binding, expiry, sandbox,
+                                 verification gate.
+  test_persistence_and_audit.py  database, audit chain, tamper detection.
+  test_api_and_dashboard.py      the API end to end, deletion, AI status.
+  test_end_to_end.py             the whole pipeline without the API.
+
+
+5. KNOWN GAPS IN THE CODE (for future work)
+---------------------------------------------------------------------------
+  - No authentication on the API.
+  - Default sandbox mode runs repository tests on the host.
+  - ApprovalService and agent results live only in memory; GET scan and
+    report routes only read memory, not the database.
+  - The Gatekeeper cannot confirm that content written by the AI is
+    correct (for example that a pinned commit SHA exists).
+  - Indirect npm dependencies are not fixed; lock files are not
+    regenerated.
+  - cache.get_cached_scan and check_and_update_budget are never called.
+  - The HTML report inserts finding text without HTML escaping.
+  - Many timestamps use datetime.utcnow(), which newer Python versions
+    mark as deprecated.

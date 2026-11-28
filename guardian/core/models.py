@@ -108,3 +108,5 @@ class ScanReport(BaseModel):
     findings: List[Finding] = Field(default_factory=list)
     verdict: PolicyVerdict = PolicyVerdict.REVIEW
     verdict_summary: str = ""
+    # Where exploit data came from and whether it was live, cached or unavailable.
+    threat_intel: Dict[str, Any] = Field(default_factory=dict)

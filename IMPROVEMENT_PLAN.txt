@@ -1,0 +1,284 @@
+GUARDIAN IMPROVEMENT PLAN
+How to make this a stronger project, and one you can put on a resume
+===========================================================================
+
+WHERE THE PROJECT STANDS NOW
+---------------------------------------------------------------------------
+Strengths that are real and worth keeping:
+  - A clear multi-step design: scan, score, policy, AI agents, human
+    approval, testing, audit log.
+  - Real scanner integration (Syft, Grype, OSV-Scanner, zizmor) with
+    results merged into one model.
+  - Safety ideas that many similar projects skip: approvals tied to the
+    exact patch hash and commit IDs, Zip Slip protection, a hash-chained
+    audit log, AI output checked by fixed rules, "tests passed" reported
+    separately from "flaw fixed".
+  - 32 automated tests and CI on three Python versions.
+
+What weakens it today (see CODEBASE_EXPLAINED.txt, section 5):
+  - The AI part never really runs from the dashboard or the CLI. The mock
+    always returns the same pyyaml patch. Anyone who tries the demo or
+    reads the code will notice this first.
+  - The README says "enterprise-grade" and "isolated sandbox", but there
+    is no login and the default sandbox runs tests on the host.
+  - Exploit data (KEV, EPSS) is a fixed list of a few CVEs.
+  - Approvals and agent results disappear when the server restarts.
+  - No numbers show how well it works.
+
+The main principle of this plan: an interviewer will open the repository
+and read the code. A smaller project where every claim is true is worth
+more than a large one where the key feature is a placeholder. So the
+first phase makes the existing claims true, and later phases add
+measurable results.
+
+Effort sizes below: S = a few hours, M = one to three days, L = about a
+week.
+
+
+PHASE 1: MAKE THE CORE CLAIMS TRUE (do this first)
+---------------------------------------------------------------------------
+1.1  Real patch generation for dependency findings (M)
+     Most findings are "package X version Y has CVE Z, fixed in version
+     W". This kind of fix does not need AI. Write a deterministic fixer
+     that edits requirements.txt, pyproject.toml or package.json to the
+     lowest fixed version the scanners report (Finding.fixed_version).
+     Use AI only for the explanation, and for code-level findings that
+     need a code change.
+     Files: guardian/agents/nodes/fixer.py, new guardian/remediation/.
+     Why it matters: patches become correct and testable, and you can
+     explain why you used rules where rules are reliable and AI where
+     judgement is needed. Interviewers value that reasoning.
+
+1.2  Make the real AI path work end to end (M)
+     - Add a dashboard switch for mock or real AI, and remove the
+       always-True --mock-llm flag in cli.py (add --real-llm instead).
+     - When the AI call fails, report the failure instead of silently
+       returning mock answers (llm_service.py invoke_structured).
+     - Validate AI replies against the Pydantic models and retry on
+       invalid JSON.
+     - Record real token counts from the API responses instead of fixed
+       estimates.
+     - Consider adding Claude as a provider behind the same interface.
+
+1.3  Gatekeeper reads the diff itself (S)
+     Parse the file names from the "--- a/" and "+++ b/" lines and check
+     those, instead of trusting the AI's modified_files list. Reject a
+     patch whose diff touches files not in that list. Add tests that try
+     to sneak in an extra file.
+
+1.4  Real exploit data (S-M)
+     Download the CISA KEV catalogue (a public JSON file) and EPSS scores
+     (public FIRST.org API or daily CSV), cache them in SQLite with a
+     refresh date, and use them in risk/engine.py. Keep the fixed lists
+     only as an offline fallback, and show in the report which source was
+     used.
+
+1.5  Read the threshold settings (S)
+     config.py should read GUARDIAN_BLOCK_THRESHOLD and
+     GUARDIAN_REVIEW_THRESHOLD, since the README and docker-compose.yml
+     already set them.
+
+1.6  Fix the README (S)
+     Remove "enterprise-grade". State plainly what is mocked, what needs
+     Docker, and what is not built yet. This alone removes the biggest
+     credibility problem.
+
+
+PHASE 2: SECURITY AND RELIABILITY (expected of a security tool)
+---------------------------------------------------------------------------
+2.1  Authentication and roles (M)
+     Add API keys or login (for example OAuth with GitHub). Add at least
+     two roles: "viewer" and "approver". Take approver_id from the logged-
+     in user, not from the request body. Forbid approving your own patch
+     request if you add multi-user support.
+
+2.2  Sandbox in Docker by default (M)
+     Make Docker the default when it is available and show a clear warning
+     in the dashboard and report when tests ran on the host. Pin the image
+     by digest, add a read-only root filesystem, drop Linux capabilities,
+     and add a time limit per stage. Write tests that prove the network is
+     blocked inside the sandbox.
+
+2.3  Store everything in the database (M)
+     Load approvals, agent results and scans from SQLite so a restart
+     loses nothing. Make GET /api/scans/{id} and the report routes read
+     from the database. Consider moving to PostgreSQL with migrations
+     (Alembic) if you want to show production experience.
+
+2.4  Run scans in the background (M)
+     A scan takes 25+ seconds and currently blocks the HTTP request.
+     Return a job ID immediately, run the scan in a worker, and let the
+     dashboard poll or receive updates. This removes timeouts on large
+     repositories and is a common interview topic.
+
+2.5  Harden Git calls (S)
+     Every Git command on an untrusted repository should disable hooks and
+     helpers (core.fsmonitor=false, core.hooksPath set to an empty folder,
+     protocol restrictions on clone). runner.py already does this for
+     ls-files; ingestion/repository.py does not.
+
+2.6  Security review of your own project (S)
+     Run Guardian on itself and fix what it finds (for example pin the
+     GitHub Actions in ci.yml to commit hashes). Add Bandit and pip-audit
+     to CI. Showing that the tool passes its own checks is a strong point.
+
+
+PHASE 3: MEASURE HOW WELL IT WORKS (this is what makes it resume-worthy)
+---------------------------------------------------------------------------
+3.1  Benchmark set (L)
+     Pick 20-50 public repositories with known, already-fixed
+     vulnerabilities. For each, record the vulnerable commit and the
+     commit where the maintainers fixed it. Sources: GitHub Security
+     Advisories, the OSV database, intentionally vulnerable projects such
+     as the Vulnerable-Flask-App you already tested.
+
+3.2  Evaluation script (M)
+     A script (for example scripts/evaluate.py) that runs Guardian on each
+     benchmark repository and records:
+       - how many known vulnerabilities were found (recall),
+       - how many reported findings were real (precision),
+       - how many generated patches applied cleanly,
+       - how many patched versions still passed their tests,
+       - how many patches removed the vulnerability on rescan,
+       - how often your patch matched the maintainers' real fix,
+       - time and AI cost per repository.
+     Compare: deterministic fixer only, AI only, and both combined.
+
+3.3  Measure the effect of de-duplication and scoring (S)
+     You already have one real example: on this project, findings went
+     from 51 to 31 after de-duplication and to 11 after skipping ignored
+     files. Measure the same on the benchmark set, and measure how often
+     the top 5 ranked findings include the vulnerability that maintainers
+     actually fixed first.
+
+3.4  Publish the results (S)
+     Add a results table to the README, plus the script, so anyone can
+     reproduce the numbers. Real numbers are the most convincing part of
+     any resume project.
+
+
+PHASE 4: REAL INTEGRATIONS (shows it fits into a real workflow)
+---------------------------------------------------------------------------
+4.1  GitHub App or GitHub Action (L)
+     Run Guardian on every pull request, post the comment that
+     integrations/github.py already builds, and set a commit status. Let
+     an approver approve from the pull request. Open the fix as a new
+     pull request instead of only showing the diff. Never merge
+     automatically (keep that rule).
+
+4.2  SARIF output (S)
+     SARIF is the standard JSON format for scanner results. GitHub shows
+     SARIF results in its "Code scanning" tab. Adding it is small and
+     shows you know the ecosystem.
+
+4.3  More ecosystems (M each)
+     Lock files for Python (poetry.lock, uv.lock), JavaScript
+     (package-lock.json, pnpm-lock.yaml), Go (go.mod), Java (pom.xml).
+     Lock files also restore checks on indirect dependencies, which the
+     .gitignore change removed for repositories without a lock file.
+
+4.4  Reachability analysis (L, optional and impressive)
+     Instead of "the package is imported", check whether the code calls
+     the specific vulnerable function (for example yaml.load without
+     SafeLoader). Use Python's ast module for Python. Feed this into the
+     risk score. This is an active research and industry topic.
+
+
+PHASE 5: ENGINEERING QUALITY (what reviewers check quickly)
+---------------------------------------------------------------------------
+5.1  Code quality tools in CI (S)
+     Ruff (lint and format), mypy (types), test coverage with a minimum
+     threshold, pre-commit hooks. Add the coverage badge to the README.
+
+5.2  Split app.py (S-M)
+     app.py has 725 lines, including the whole dashboard as a string.
+     Move routes into separate router files and move the dashboard into a
+     real frontend.
+
+5.3  Real frontend (M)
+     A React + TypeScript app built with Vite, instead of compiling JSX in
+     the browser with Babel from a CDN. Add a proper diff viewer, approval
+     buttons with confirmation, and scan progress.
+
+5.4  Logging and metrics (S-M)
+     Structured JSON logs, a request ID on every log line, and a /metrics
+     route (Prometheus format) with scan durations, finding counts, AI
+     tokens and errors.
+
+5.5  Packaging (S)
+     A pyproject.toml so it installs with "pip install ." and provides a
+     "guardian" command. Publish a Docker image to GitHub Container
+     Registry from CI.
+
+5.6  Faster tests (S)
+     Mock the scanner tools in unit tests and keep the real tools for a
+     small set of integration tests marked separately. The suite should
+     run in seconds, with the slow tests in their own CI job.
+
+5.7  Replace datetime.utcnow() (S)
+     It is deprecated in newer Python versions. Use
+     datetime.now(timezone.utc).
+
+
+PHASE 6: PRESENTATION
+---------------------------------------------------------------------------
+6.1  README rewrite: one-sentence summary, an architecture diagram, a
+     2-minute demo video or GIF, the results table from Phase 3, a "how it
+     stays safe" section, and an honest limitations section.
+6.2  A design document (docs/DESIGN.md) explaining the main decisions and
+     the alternatives you rejected: why a human approval gate, why the
+     patch hash binding, why rules check AI output, why tests and the
+     security rescan are reported separately.
+6.3  A threat model (docs/THREAT_MODEL.md): what an attacker could do with
+     a malicious repository or a malicious AI reply, and which control
+     stops each one. Security employers look for this.
+6.4  A hosted demo with mock data and authentication switched on, so
+     reviewers can try it without installing anything.
+
+
+RECOMMENDED ORDER
+---------------------------------------------------------------------------
+If you have about two weeks:
+  1.1, 1.3, 1.5, 1.6, 2.6, 5.1, 3.1 (small, 15 repositories), 3.2, 3.4,
+  6.1.
+  This gives you a project where every claim is true and you have real
+  numbers.
+
+If you have about a month, add:
+  1.2, 1.4, 2.1, 2.2, 2.3, 4.1, 4.2, 6.2, 6.3.
+
+Later, if you want to stand out further:
+  2.4, 4.3, 4.4, 5.3, 5.4, 6.4.
+
+
+HOW TO DESCRIBE IT ON A RESUME
+---------------------------------------------------------------------------
+Only use numbers you have measured with the Phase 3 evaluation script.
+Fill in the brackets after you run it.
+
+  - Built an AI-assisted security remediation pipeline (Python, FastAPI,
+    LangGraph) that combines Syft, Grype, OSV-Scanner and zizmor results,
+    ranks findings with a contextual risk score, and generates dependency
+    patches validated in a Docker sandbox.
+
+  - Reduced reported findings by [X]% through cross-scanner
+    de-duplication and exclusion of non-source files, while keeping
+    recall of known vulnerabilities at [Y]% on a benchmark of [N] public
+    repositories.
+
+  - Generated patches that removed the vulnerability for [X] of [N]
+    benchmark cases, [Y]% of which matched the maintainers' own fix,
+    with [Z]% still passing the project's test suite.
+
+  - Designed safety controls for AI-generated code changes: human
+    approval bound to the patch SHA-256 and commit IDs, rule-based
+    validation of AI output, a hash-chained audit log, and sandboxed test
+    execution with no network access.
+
+Be ready to explain in an interview:
+  - Why AI output is checked by fixed rules and never trusted alone.
+  - Why passing tests do not prove a vulnerability is fixed.
+  - How the audit hash chain detects edits, and why it cannot prevent a
+    full rewrite by someone with database access.
+  - What you would change to run this for many teams (authentication,
+    background jobs, PostgreSQL, rate limits on AI cost).

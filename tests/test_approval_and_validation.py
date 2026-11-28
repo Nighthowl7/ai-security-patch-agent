@@ -94,16 +94,10 @@ def test_sandbox_runner_and_verification_gate(temp_repo):
         head_commit_sha="b" * 40,
     )
 
-    # Valid patch upgrading pyyaml
-    patch_diff = (
-        "--- a/requirements.txt\n"
-        "+++ b/requirements.txt\n"
-        "@@ -1,3 +1,3 @@\n"
-        " requests==2.19.0\n"
-        "-pyyaml==5.1\n"
-        "+pyyaml>=6.0.1\n"
-        " pytest>=7.0.0\n"
-    )
+    # Valid patch upgrading pyyaml, built from the file's real bytes (keeps its line endings)
+    from guardian.remediation.diff import make_unified_diff
+    req = (temp_repo / "requirements.txt").read_bytes().decode("utf-8")
+    patch_diff = make_unified_diff("requirements.txt", req, req.replace("pyyaml==5.1", "pyyaml>=6.0.1"))
     patch_hash = hashlib.sha256(patch_diff.encode("utf-8")).hexdigest()
 
     patch = PatchProposal(

@@ -29,6 +29,28 @@ class ReportGenerator:
         return json.dumps(data, indent=2, default=str)
 
     @staticmethod
+    def _kev_cell(f) -> str:
+        if f.kev_status:
+            return "🚨 Yes"
+        if not f.cve_id:
+            return "-"
+        ti = f.evidence.get("threat_intel") or {}
+        return "No" if ti.get("kev") is False else "Unknown"
+
+    @staticmethod
+    def _threat_intel_line(scan_report) -> str:
+        ti = scan_report.threat_intel or {}
+        if not ti:
+            return "not looked up"
+        kev, epss = ti.get("kev", {}), ti.get("epss", {})
+        kev_text = f"CISA KEV {kev.get('status', 'unknown')}"
+        if kev.get("fetched_at"):
+            kev_text += f" (downloaded {kev['fetched_at'][:16].replace('T', ' ')} UTC, {kev.get('entries', 0)} entries)"
+        epss_text = f"FIRST EPSS {epss.get('status', 'unknown')} ({epss.get('scored', 0)} of {epss.get('requested', 0)} CVEs scored)"
+        details = "; ".join(d for d in (kev.get("detail"), epss.get("detail")) if d)
+        return f"{kev_text}; {epss_text}" + (f". Note: {details}" if details else "")
+
+    @staticmethod
     def generate_html_report(
         scan_report: ScanReport,
         patches: Optional[Dict[str, PatchProposal]] = None,
@@ -50,7 +72,7 @@ class ReportGenerator:
               <td><span style="background:{sev_color};color:white;padding:2px 8px;border-radius:4px;font-weight:bold;font-size:12px;">{f.severity.value}</span></td>
               <td><b>{f.package_name or '-'}</b></td>
               <td><b>{f.contextual_risk_score}</b> / 100</td>
-              <td>{'🚨 Yes' if f.kev_status else 'No'}</td>
+              <td>{ReportGenerator._kev_cell(f)}</td>
               <td>{f.dependency_exposure}</td>
               <td><code>{f.finding_status.value}</code></td>
               <td>{f.description[:120]}...</td>
@@ -94,6 +116,7 @@ class ReportGenerator:
       <h1>🛡️ Guardian Security Report</h1>
       <p><b>Repository:</b> {scan_report.repo_info.name} | <b>Head SHA:</b> <code>{scan_report.repo_info.head_commit_sha}</code></p>
       <p><b>Verdict:</b> <span class="badge badge-{scan_report.verdict.value}">{scan_report.verdict.value}</span> - {scan_report.verdict_summary}</p>
+      <p><b>Exploit data:</b> {ReportGenerator._threat_intel_line(scan_report)}</p>
     </div>
 
     <h2>Vulnerability Findings ({len(scan_report.findings)})</h2>

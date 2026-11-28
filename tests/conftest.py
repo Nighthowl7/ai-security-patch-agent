@@ -1,9 +1,42 @@
 """Pytest test fixtures for Guardian."""
 
+import atexit
+import os
 import shutil
 import tempfile
 from pathlib import Path
 import pytest
+
+# Point Guardian at a throwaway database before any guardian module is imported.
+# guardian.api.app opens config.db_path at import time, so without this the API
+# tests write their repositories and scans into the developer's real guardian.db.
+_TEST_DB_DIR = tempfile.mkdtemp(prefix="guardian_test_db_")
+os.environ["GUARDIAN_DB_PATH"] = os.path.join(_TEST_DB_DIR, "guardian_test.db")
+atexit.register(shutil.rmtree, _TEST_DB_DIR, ignore_errors=True)
+
+# Normal test runs must not spend AI credit or depend on the network, so they use
+# Guardian's real "no API key" and "offline threat intel" modes. Setting the keys
+# to empty here (before guardian.core.config loads .env) stops .env from adding
+# them. Run with GUARDIAN_LIVE_TESTS=1 to also run the tests marked @pytest.mark.live,
+# which call the real AI provider and download CISA KEV / FIRST EPSS data.
+LIVE = os.getenv("GUARDIAN_LIVE_TESTS") == "1"
+if not LIVE:
+    for _key in ("GEMINI_API_KEY", "DEEPSEEK_API_KEY"):
+        os.environ[_key] = ""
+    os.environ["GUARDIAN_THREAT_INTEL"] = "offline"
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "live: calls real AI / threat-intel services (needs GUARDIAN_LIVE_TESTS=1)")
+
+
+def pytest_collection_modifyitems(config, items):
+    if LIVE:
+        return
+    skip = pytest.mark.skip(reason="live test: set GUARDIAN_LIVE_TESTS=1 (uses real API keys and network)")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip)
 
 
 @pytest.fixture

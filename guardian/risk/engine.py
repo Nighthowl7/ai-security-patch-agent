@@ -1,7 +1,10 @@
 """Contextual Risk Scoring Engine for vulnerability prioritization."""
 
-from typing import List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from guardian.core.models import Finding, Severity
+
+if TYPE_CHECKING:
+    from guardian.risk.threat_intel import ThreatIntelService
 
 
 class RiskEngine:
@@ -14,10 +17,11 @@ class RiskEngine:
        - Medium: 18 points base (CVSS 4.0-6.9)
        - Low: 8 points base (CVSS 0.1-3.9)
        - Info: 2 points base
-    2. CISA Known Exploited Vulnerability (KEV):
-       - If listed on KEV (actively weaponized/exploited in the wild): +25 points.
-    3. EPSS (Exploit Prediction Scoring System):
+    2. CISA Known Exploited Vulnerability (KEV), from the live CISA feed:
+       - If listed on KEV (actively exploited in the wild): +25 points.
+    3. EPSS (Exploit Prediction Scoring System), from the FIRST API:
        - Probability of exploitation in next 30 days: + (epss_score * 20) points.
+       - Unknown EPSS adds nothing (no assumed default).
     4. Dependency Exposure Factor:
        - Direct runtime dependency: multiplier 1.0
        - Transitive runtime dependency: multiplier 0.75
@@ -30,26 +34,36 @@ class RiskEngine:
        - Deterministic rounding to 2 decimal places and stable tie-breaking.
     """
 
-    # Simulated KEV list for high-profile CVEs commonly encountered
-    KNOWN_KEV_CVES = {
-        "CVE-2021-44228",  # Log4Shell
-        "CVE-2022-22965",  # Spring4Shell
-        "CVE-2021-26084",  # Confluence OGNL
-        "CVE-2020-1472",   # Zerologon
-        "CVE-2018-1000656",# Flask json denial
-        "CVE-2020-14343",  # PyYAML arbitrary code execution
-    }
+    def __init__(self, threat_intel: Optional["ThreatIntelService"] = None):
+        """threat_intel supplies live CISA KEV / FIRST EPSS data. Without it,
+        the kev_status / epss_score already on each finding are used as-is."""
+        self.threat_intel = threat_intel
+        self.last_summary: Dict[str, Any] = {}
 
-    # Known EPSS scores for realistic baseline scoring
-    KNOWN_EPSS_SCORES = {
-        "CVE-2021-44228": 0.97,
-        "CVE-2020-14343": 0.88,
-        "CVE-2018-18074": 0.42,
-        "CVE-2019-11236": 0.15,
-    }
+    def apply_threat_intel(self, findings: List[Finding]) -> None:
+        if not self.threat_intel:
+            self.last_summary = {}
+            return
+        data, self.last_summary = self.threat_intel.lookup(f.cve_id for f in findings if f.cve_id)
+        for f in findings:
+            info = data.get((f.cve_id or "").upper())
+            if not info:
+                continue
+            if info["kev"] is not None:
+                f.kev_status = info["kev"]
+            if info["epss"] is not None:
+                f.epss_score = info["epss"]
+            f.evidence["threat_intel"] = {
+                "kev": info["kev"],  # None = KEV data unavailable
+                "epss": info["epss"],  # None = no EPSS score / unavailable
+                "epss_percentile": info["percentile"],
+                "kev_status": self.last_summary["kev"]["status"],
+                "epss_status": self.last_summary["epss"]["status"],
+            }
 
     def evaluate_findings(self, findings: List[Finding]) -> List[Finding]:
         """Calculates risk score for each finding and ranks them stably."""
+        self.apply_threat_intel(findings)
         for finding in findings:
             self.score_finding(finding)
 
@@ -75,16 +89,11 @@ class RiskEngine:
         # 1. Base Score
         base_score = self._calculate_base_score(finding)
 
-        # 2. KEV Status Check
-        if finding.cve_id and finding.cve_id in self.KNOWN_KEV_CVES:
-            finding.kev_status = True
+        # 2. CISA KEV (set by apply_threat_intel from live data)
         kev_bonus = 25.0 if finding.kev_status else 0.0
 
-        # 3. EPSS Score Check
-        if finding.cve_id and finding.cve_id in self.KNOWN_EPSS_SCORES:
-            finding.epss_score = self.KNOWN_EPSS_SCORES[finding.cve_id]
-        epss_val = finding.epss_score or 0.05
-        epss_bonus = min(20.0, epss_val * 20.0)
+        # 3. EPSS probability (unknown = no bonus; never a guessed default)
+        epss_bonus = min(20.0, finding.epss_score * 20.0) if finding.epss_score is not None else 0.0
 
         # 4. Exposure Multiplier
         exposure_mult = 1.0

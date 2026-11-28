@@ -7,6 +7,18 @@ from typing import Any, Dict, List, Optional
 from guardian.core.config import config
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3's own context manager only commits/rolls back and leaves the
+    connection open. Leaked connections keep the database file locked, which on
+    Windows prevents it from being deleted. Close on exit as well."""
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 class DatabaseManager:
     """Manages SQLite connection, transactions, and schema creation."""
 
@@ -15,7 +27,7 @@ class DatabaseManager:
         self._init_db()
 
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, factory=_ClosingConnection)
         conn.row_factory = sqlite3.Row
         # Enable WAL mode for high concurrency and foreign keys
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -163,6 +175,30 @@ class DatabaseManager:
                 data_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kev_entries (
+                cve_id TEXT PRIMARY KEY,
+                vendor TEXT,
+                product TEXT,
+                date_added TEXT,
+                known_ransomware TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS epss_scores (
+                cve_id TEXT PRIMARY KEY,
+                epss REAL,            -- NULL: FIRST has no score for this CVE
+                percentile REAL,
+                score_date TEXT,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS threat_intel_meta (
+                source TEXT PRIMARY KEY,
+                fetched_at TEXT,
+                status TEXT NOT NULL,
+                detail TEXT,
+                entries INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS token_budgets (

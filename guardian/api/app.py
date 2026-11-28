@@ -7,6 +7,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from typing import Any, Dict, List, Optional
 
+from guardian.core.config import config
 from guardian.core.models import Finding, FindingStatus, PolicyVerdict, RepositoryInfo, ScanReport, Severity
 from guardian.ingestion.repository import RepositoryIngestion
 from guardian.scanners.runner import ScannerRunner
@@ -127,10 +128,49 @@ def list_repositories():
     return list(repositories.values())
 
 
+@app.delete("/api/repositories/{repo_id}")
+def delete_repository(repo_id: str):
+    repo = repositories.get(repo_id) or store.get_repository(repo_id)
+    if repo is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+
+    store.delete_repository(repo_id)
+    repositories.pop(repo_id, None)
+    removed_scans = [sid for sid, s in scans.items() if s.repo_info.repo_id == repo_id]
+    for sid in removed_scans:
+        scans.pop(sid, None)
+        state = agent_states.pop(sid, None)
+        if state:
+            for case_id in state.patches:
+                verification_results.pop(case_id, None)
+
+    try:
+        workspace_removed = ingestor.remove_workspace(repo)
+    except OSError as e:
+        # The record is already gone; report the leftover directory instead of failing.
+        workspace_removed = False
+        audit_logger.record_event(
+            event_type="REPOSITORY_WORKSPACE_CLEANUP_FAILED",
+            repo_id=repo_id,
+            payload={"path": repo.local_path, "error": str(e)},
+        )
+
+    audit_logger.record_event(
+        event_type="REPOSITORY_DELETED",
+        repo_id=repo_id,
+        payload={"name": repo.name, "source": repo.source_uri, "workspace_removed": workspace_removed},
+    )
+    return {"repo_id": repo_id, "deleted": True, "workspace_removed": workspace_removed}
+
+
 @app.post("/api/scans", response_model=ScanReport)
 def trigger_scan(repo_id: str):
     if repo_id not in repositories:
-        raise HTTPException(status_code=404, detail="Repository not found")
+        # The in-memory cache is empty after a restart; fall back to SQLite.
+        persisted = store.get_repository(repo_id)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail="Repository not found")
+        repositories[repo_id] = persisted
     repo = repositories[repo_id]
 
     report = scanner_runner.run_scan(repo)
@@ -174,20 +214,27 @@ def get_findings(
     return findings
 
 
+@app.get("/api/ai/status")
+def ai_status():
+    """Which AI providers are configured (names and models only, never keys)."""
+    return {**LLMService().status(), "threat_intel_mode": config.threat_intel_mode}
+
+
 @app.post("/api/agents/run", response_model=Dict[str, Any])
-def run_agent_workflow(scan_id: str, mock_llm: bool = True):
+def run_agent_workflow(scan_id: str, use_ai: bool = True):
+    """Runs the agent pipeline. With use_ai=true and an API key configured, the
+    Investigator/Verifier (and Fixer for code changes) call the real AI.
+    Otherwise only rule-based dependency fixes are produced."""
     if scan_id not in scans:
         raise HTTPException(status_code=404, detail="Scan not found")
     scan = scans[scan_id]
 
-    llm = LLMService(mock_mode=mock_llm)
-    workflow = AgentWorkflow(llm_service=llm)
-
+    workflow = AgentWorkflow(llm_service=LLMService(), use_ai=use_ai)
     init_state = AgentWorkflowState(repo_info=scan.repo_info, findings=scan.findings)
     final_state = workflow.run(init_state)
     agent_states[scan_id] = final_state
 
-    # Auto-create pending approvals for gatekeeper-passed patches
+    # Create pending approvals only for patches that passed the Gatekeeper
     created_approvals = []
     for cid, patch in final_state.patches.items():
         gk = final_state.gatekeeper_results.get(cid)
@@ -204,7 +251,11 @@ def run_agent_workflow(scan_id: str, mock_llm: bool = True):
         event_type="AGENT_WORKFLOW_COMPLETED",
         scan_id=scan_id,
         payload={
+            "ai_enabled": final_state.ai_enabled,
+            "model_used": final_state.model_used,
+            "token_usage": final_state.token_usage,
             "cases_count": len(final_state.cases),
+            "case_statuses": {c.case_id: c.status.value for c in final_state.cases},
             "patches_count": len(final_state.patches),
             "created_approvals": created_approvals,
         },
@@ -213,8 +264,14 @@ def run_agent_workflow(scan_id: str, mock_llm: bool = True):
     return {
         "scan_id": scan_id,
         "status": final_state.workflow_status,
-        "cases": [c.model_dump() for c in final_state.cases],
-        "patches": {k: p.model_dump() for k, p in final_state.patches.items()},
+        "ai_enabled": final_state.ai_enabled,
+        "model_used": final_state.model_used,
+        "token_usage": final_state.token_usage,
+        "cases": [c.model_dump(mode="json") for c in final_state.cases],
+        "patches": {k: p.model_dump(mode="json") for k, p in final_state.patches.items()},
+        "gatekeeper_results": {k: g.model_dump(mode="json") for k, g in final_state.gatekeeper_results.items()},
+        "evidence": {k: e.model_dump(mode="json") for k, e in final_state.evidence_packets.items()},
+        "verification": {k: v.model_dump(mode="json") for k, v in final_state.verification_reports.items()},
         "created_approvals": created_approvals,
     }
 
@@ -327,6 +384,8 @@ def serve_dashboard():
       const [repos, setRepos] = useState([]);
       const [currentScan, setCurrentScan] = useState(null);
       const [agentResult, setAgentResult] = useState(null);
+      const [aiStatus, setAiStatus] = useState(null);
+      const [useAi, setUseAi] = useState(true);
       const [audit, setAudit] = useState([]);
       const [loading, setLoading] = useState(false);
       const [statusMessage, setStatusMessage] = useState('');
@@ -353,6 +412,7 @@ def serve_dashboard():
       useEffect(() => {
         refreshRepos();
         refreshAudit();
+        fetch('/api/ai/status').then(r => r.json()).then(setAiStatus).catch(() => {});
       }, []);
 
       const handleAddRepo = async () => {
@@ -398,20 +458,67 @@ def serve_dashboard():
         setLoading(false);
       };
 
-      const handleRunAgents = async () => {
-        if (!currentScan) return;
+      const handleDeleteRepo = async (repo) => {
+        const note = repo.source_type === 'LOCAL'
+          ? 'Your local folder will not be touched.'
+          : 'Guardian\\'s downloaded copy will be deleted.';
+        if (!confirm(`Remove "${repo.name}" and all its scans from Guardian?\\n${note}`)) return;
         setLoading(true);
         try {
-          const res = await fetch(`/api/agents/run?scan_id=${currentScan.scan_id}&mock_llm=true`, { method: 'POST' });
+          const res = await fetch(`/api/repositories/${encodeURIComponent(repo.repo_id)}`, { method: 'DELETE' });
+          if (!res.ok) {
+            const data = await res.json();
+            alert('Failed to delete repository: ' + (data.detail || JSON.stringify(data)));
+          } else {
+            if (currentScan?.repo_info?.repo_id === repo.repo_id) {
+              setCurrentScan(null);
+              setAgentResult(null);
+            }
+            await refreshRepos();
+            await refreshAudit();
+          }
+        } catch (e) {
+          alert('Failed to delete repository: ' + e);
+        }
+        setLoading(false);
+      };
+
+      const handleRunAgents = async () => {
+        if (!currentScan) return;
+        const withAi = useAi && aiStatus?.configured;
+        setLoading(true);
+        setStatusMessage(withAi
+          ? 'Running agents with real AI (each AI step can take up to a minute)...'
+          : 'Running rule-based fixes (AI off)...');
+        try {
+          const res = await fetch(`/api/agents/run?scan_id=${currentScan.scan_id}&use_ai=${withAi ? 'true' : 'false'}`, { method: 'POST' });
           const data = await res.json();
-          setAgentResult(data);
-          setTab('agents');
-          await refreshAudit();
+          if (!res.ok) {
+            alert('Agent run failed: ' + (data.detail || JSON.stringify(data)));
+          } else {
+            setAgentResult(data);
+            setTab('agents');
+            await refreshAudit();
+          }
         } catch(e) {
           alert('Agent run failed: ' + e);
         }
         setLoading(false);
+        setStatusMessage('');
       };
+
+      const kevLabel = (f) => {
+        const ti = f.evidence?.threat_intel;
+        if (f.kev_status) return <span class="text-red-400 font-bold">🚨 Exploited</span>;
+        if (!f.cve_id) return '—';
+        if (!ti || ti.kev === null) return <span class="text-slate-500" title="CISA KEV data unavailable">Unknown</span>;
+        return 'No';
+      };
+
+      const statusColor = (st) => ({
+        GATEKEEPER_PASSED: 'text-emerald-400', GATEKEEPER_FAILED: 'text-red-400', FAILED: 'text-red-400',
+        REJECTED: 'text-amber-400', NO_FIX_AVAILABLE: 'text-amber-400', SKIPPED: 'text-slate-400',
+      }[st] || 'text-slate-300');
 
       const filteredFindings = currentScan?.findings?.filter(f => 
         filterSev === 'ALL' || f.severity === filterSev
@@ -500,12 +607,21 @@ def serve_dashboard():
                       <h3 class="font-bold text-lg text-white">{r.name}</h3>
                       <p class="text-xs text-slate-400">Path: {r.local_path} | Head: {r.head_commit_sha?.slice(0, 8)}</p>
                     </div>
-                    <button 
-                      onClick={() => handleScan(r.repo_id)}
-                      class="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded font-medium text-sm transition"
-                    >
-                      Run Security Scan
-                    </button>
+                    <div class="flex gap-2">
+                      <button
+                        onClick={() => handleScan(r.repo_id)}
+                        class="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded font-medium text-sm transition"
+                      >
+                        Run Security Scan
+                      </button>
+                      <button
+                        onClick={() => handleDeleteRepo(r)}
+                        disabled={loading}
+                        class="bg-slate-700 hover:bg-red-600 text-white px-4 py-2 rounded font-medium text-sm transition disabled:opacity-50"
+                      >
+                        Delete
+                      </button>
+                    </div>
                   </div>
                 ))}
                 {repos.length === 0 && <p class="text-slate-500">No repositories added yet.</p>}
@@ -530,13 +646,26 @@ def serve_dashboard():
                     <option value="LOW">Low</option>
                   </select>
                 </div>
-                {currentScan && (
-                  <button 
-                    onClick={handleRunAgents}
-                    class="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded font-medium text-sm transition"
-                  >
-                    Run LangGraph Patch Pipeline
-                  </button>
+                                {currentScan && (
+                  <div class="flex items-center gap-4">
+                    <span class="text-xs text-slate-400">
+                      {aiStatus?.configured
+                        ? <>AI: {aiStatus.providers.map(p => `${p.name} (${p.model})`).join(', ')}</>
+                        : <>AI: not configured (rule-based fixes only)</>}
+                    </span>
+                    <label class={`text-sm flex items-center gap-2 ${aiStatus?.configured ? '' : 'opacity-50'}`}>
+                      <input type="checkbox" checked={useAi && !!aiStatus?.configured}
+                        disabled={!aiStatus?.configured} onChange={e => setUseAi(e.target.checked)} />
+                      Use AI
+                    </label>
+                    <button
+                      onClick={handleRunAgents}
+                      disabled={loading}
+                      class="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded font-medium text-sm transition disabled:opacity-50"
+                    >
+                      Run Patch Pipeline
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -568,7 +697,7 @@ def serve_dashboard():
                         </td>
                         <td class="p-3 font-medium">{f.package_name || '-'}</td>
                         <td class="p-3 font-bold text-white">{f.contextual_risk_score} / 100</td>
-                        <td class="p-3">{f.kev_status ? <span class="text-red-400 font-bold">🚨 Active</span> : 'No'}</td>
+                        <td class="p-3">{kevLabel(f)}</td>
                         <td class="p-3 capitalize text-slate-400">{f.dependency_exposure}</td>
                         <td class="p-3"><span class="text-xs bg-slate-700 px-2 py-0.5 rounded">{f.finding_status}</span></td>
                       </tr>
@@ -602,29 +731,63 @@ def serve_dashboard():
 
           {tab === 'agents' && (
             <div>
-              <h2 class="text-xl font-semibold mb-4">AI Agent Workflow & Generated Patches</h2>
+              <h2 class="text-xl font-semibold mb-4">Agent Workflow & Generated Patches</h2>
               {agentResult ? (
                 <div class="space-y-6">
-                  {Object.entries(agentResult.patches || {}).map(([cid, patch]) => (
+                  <p class="text-sm text-slate-400">
+                    {agentResult.ai_enabled
+                      ? `AI: ${agentResult.model_used || 'no successful AI call'} · ${agentResult.token_usage?.total_tokens ?? 0} tokens`
+                      : 'AI was not used for this run: dependency cases got rule-based fixes; code cases were skipped.'}
+                  </p>
+                  <div class="bg-slate-800 border border-slate-700 rounded-lg overflow-x-auto">
+                    <table class="w-full text-left text-sm">
+                      <thead class="text-slate-400 border-b border-slate-700">
+                        <tr><th class="p-3">Case</th><th class="p-3">Type</th><th class="p-3">Status</th><th class="p-3">Reason</th></tr>
+                      </thead>
+                      <tbody class="divide-y divide-slate-700">
+                        {(agentResult.cases || []).map(c => (
+                          <tr key={c.case_id}>
+                            <td class="p-3 font-mono text-xs">{c.case_id}</td>
+                            <td class="p-3">{c.kind}</td>
+                            <td class={`p-3 font-bold ${statusColor(c.status)}`}>{c.status}</td>
+                            <td class="p-3 text-xs text-slate-400">{c.status_reason || ''}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {Object.entries(agentResult.patches || {}).map(([cid, patch]) => {
+                    const gk = agentResult.gatekeeper_results?.[cid];
+                    return (
                     <div key={cid} class="bg-slate-800 border border-slate-700 rounded-lg p-6">
                       <div class="flex justify-between items-start mb-4">
                         <div>
                           <h3 class="text-lg font-bold text-white">{cid}</h3>
                           <p class="text-xs text-slate-400 font-mono mt-1">Patch SHA-256: {patch.patch_hash}</p>
+                          <p class="text-xs text-slate-400 mt-1">
+                            Written by: {patch.generated_by === 'rules' ? 'rules (scanner advisory data)' : patch.generated_by}
+                            {' · '}{patch.ai_reviewed ? 'AI-reviewed' : 'not AI-reviewed'}
+                          </p>
                         </div>
-                        <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 text-xs px-2 py-1 rounded">
-                          Gatekeeper Passed
-                        </span>
+                        {gk?.passed
+                          ? <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 text-xs px-2 py-1 rounded">Gatekeeper Passed</span>
+                          : <span class="bg-red-950 text-red-400 border border-red-800 text-xs px-2 py-1 rounded">Gatekeeper Rejected</span>}
                       </div>
                       <p class="text-sm text-slate-300 mb-3">{patch.explanation}</p>
+                      {gk && !gk.passed && (
+                        <ul class="text-xs text-red-300 list-disc ml-5 mb-3">{gk.violations.map((v, i) => <li key={i}>{v}</li>)}</ul>
+                      )}
+                      {patch.potential_regressions?.length > 0 && (
+                        <ul class="text-xs text-amber-300 list-disc ml-5 mb-3">{patch.potential_regressions.map((r, i) => <li key={i}>{r}</li>)}</ul>
+                      )}
                       <pre class="bg-slate-950 p-4 rounded text-xs font-mono text-emerald-300 overflow-x-auto mb-4 border border-slate-800">
                         {patch.diff_content}
                       </pre>
                     </div>
-                  ))}
+                  );})}
                 </div>
               ) : (
-                <p class="text-slate-500">Run the LangGraph Patch Pipeline from the Findings tab to see AI outputs.</p>
+                <p class="text-slate-500">Run the patch pipeline from the Findings tab.</p>
               )}
             </div>
           )}

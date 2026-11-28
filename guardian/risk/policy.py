@@ -15,7 +15,7 @@ class PolicyEngine:
       3. Critical severity finding introduced in current commit/PR.
     - REVIEW:
       1. Contextual risk score >= 35.0 and < 70.0.
-      2. High severity findings.
+      2. Critical or high severity findings (critical is never ALLOW unless fixed).
       3. Medium severity finding with verified static usage.
       4. Any newly introduced finding not meeting BLOCK criteria.
     - ALLOW:
@@ -64,6 +64,8 @@ class PolicyEngine:
         # Review Rules
         if finding.contextual_risk_score >= self.review_threshold:
             reasons.append(f"Contextual risk score {finding.contextual_risk_score} exceeds review threshold ({self.review_threshold})")
+        if finding.severity == Severity.CRITICAL:
+            reasons.append("Critical severity vulnerability is never auto-allowed; requires security review")
         if finding.severity == Severity.HIGH:
             reasons.append("High severity vulnerability requires security review")
         if finding.finding_status == FindingStatus.INTRODUCED:

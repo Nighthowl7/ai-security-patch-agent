@@ -23,6 +23,8 @@ def test_api_workflow_end_to_end(temp_repo):
     scan_data = resp_scan.json()
     scan_id = scan_data["scan_id"]
     assert len(scan_data["findings"]) >= 2
+    assert scan_data["completed_at"] is not None
+    assert scan_data["completed_at"] >= scan_data["started_at"]
 
     # 3. Filter findings
     resp_findings = client.get(f"/api/scans/{scan_id}/findings?severity=CRITICAL")
@@ -31,15 +33,17 @@ def test_api_workflow_end_to_end(temp_repo):
     assert all(f["severity"] == "CRITICAL" for f in crit_findings)
 
     # 4. Run LangGraph Agent workflow via API
-    resp_agent = client.post(f"/api/agents/run?scan_id={scan_id}&mock_llm=true")
+    resp_agent = client.post(f"/api/agents/run?scan_id={scan_id}&use_ai=false")
     assert resp_agent.status_code == 200
     ag_data = resp_agent.json()
     assert ag_data["status"] == "COMPLETED"
+    assert ag_data["ai_enabled"] is False and ag_data["token_usage"]["total_tokens"] == 0
+    assert all(c["status"] and "kind" in c for c in ag_data["cases"])
     assert len(ag_data["patches"]) >= 1
     assert len(ag_data["created_approvals"]) >= 1
 
     approval_id = ag_data["created_approvals"][0]
-    case_id = list(ag_data["patches"].keys())[0]
+    case_id = next(cid for cid, g in ag_data["gatekeeper_results"].items() if g["passed"])
 
     # 5. Approve patch via API
     resp_appr = client.post(
@@ -112,3 +116,35 @@ def test_github_pr_comment_formatting(temp_repo):
     assert "CVE-2020-14343" in comment
     assert "🚨 Active" in comment
     assert "never automatically merges or deploys patches" in comment.lower()
+
+
+def test_delete_local_repository_keeps_user_folder(temp_repo):
+    resp = client.post("/api/repositories", json={"source_type": "LOCAL", "path_or_url": str(temp_repo)})
+    repo_id = resp.json()["repo_id"]
+    scan_id = client.post(f"/api/scans?repo_id={repo_id}").json()["scan_id"]
+
+    resp_del = client.delete(f"/api/repositories/{repo_id}")
+    assert resp_del.status_code == 200
+    assert resp_del.json() == {"repo_id": repo_id, "deleted": True, "workspace_removed": False}
+
+    # The user's own directory must survive deletion of a LOCAL repository.
+    assert (temp_repo / "app.py").exists()
+    assert repo_id not in [r["repo_id"] for r in client.get("/api/repositories").json()]
+    assert client.get(f"/api/scans/{scan_id}").status_code == 404
+    assert client.post(f"/api/scans?repo_id={repo_id}").status_code == 404
+    assert client.delete(f"/api/repositories/{repo_id}").status_code == 404
+
+    events = [e for e in client.get("/api/audit").json() if e["event_type"] == "REPOSITORY_DELETED"]
+    assert any(e["repo_id"] == repo_id for e in events)
+
+
+def test_delete_unknown_repository_returns_404():
+    assert client.delete("/api/repositories/does-not-exist").status_code == 404
+
+
+def test_ai_status_reports_providers_without_keys():
+    resp = client.get("/api/ai/status")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert set(data) >= {"configured", "providers", "threat_intel_mode"}
+    assert "key" not in str(data).lower()

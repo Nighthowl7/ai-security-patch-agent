@@ -1,8 +1,9 @@
 """Lead agent: Rule-based deterministic coordinator."""
 
 from typing import Dict, List
-from guardian.agents.state import AgentWorkflowState, CaseItem, CaseStatus
+from guardian.agents.state import AgentWorkflowState, CaseItem, CaseKind, CaseStatus
 from guardian.core.models import Finding
+from guardian.remediation.dependency_fixer import is_dependency_case
 
 
 def lead_node(state: AgentWorkflowState) -> Dict:
@@ -29,6 +30,7 @@ def lead_node(state: AgentWorkflowState) -> Dict:
                     component_name=comp,
                     findings=findings,
                     priority=max_risk,
+                    kind=CaseKind.DEPENDENCY if is_dependency_case(findings) else CaseKind.CODE,
                     status=CaseStatus.PENDING,
                 )
             )

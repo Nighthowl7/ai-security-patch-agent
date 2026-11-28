@@ -3,12 +3,15 @@
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Optional, Tuple
+from guardian.core.config import config
 from guardian.core.errors import IngestionError
 from guardian.core.models import RepositoryInfo, RepositoryType
 
@@ -16,9 +19,37 @@ from guardian.core.models import RepositoryInfo, RepositoryType
 class RepositoryIngestion:
     """Safely ingests repositories from GitHub URLs, local paths, or ZIP archives."""
 
-    def __init__(self, base_workdir: str = "/tmp/guardian_work"):
-        self.base_workdir = Path(base_workdir)
+    def __init__(self, base_workdir: Optional[str] = None):
+        # Always resolve to an absolute path. On Windows a drive-less path such as
+        # "\tmp\guardian_work" is mis-handled by Git for Windows, which then reports
+        # an empty destination as "already exists and is not an empty directory".
+        self.base_workdir = Path(base_workdir or config.workdir).expanduser().resolve()
         self.base_workdir.mkdir(parents=True, exist_ok=True)
+
+    def remove_workspace(self, repo: RepositoryInfo) -> bool:
+        """Deletes the clone/extraction Guardian created for a repository.
+
+        Only GITHUB and ZIP repositories own a workspace. LOCAL repositories point
+        at the user's own directory and are never touched. As a second guard, the
+        path must be a direct child of base_workdir. Returns True if a directory
+        was removed.
+        """
+        if repo.source_type not in (RepositoryType.GITHUB, RepositoryType.ZIP):
+            return False
+        target = Path(repo.local_path).resolve()
+        if target.parent != self.base_workdir or not target.is_dir():
+            return False
+
+        def _clear_readonly(func, path, _exc):
+            # Git marks pack files read-only, which blocks deletion on Windows.
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target, onexc=_clear_readonly)
+        else:
+            shutil.rmtree(target, onerror=_clear_readonly)
+        return True
 
     def ingest_local(self, local_path: str, base_sha: Optional[str] = None) -> RepositoryInfo:
         """Ingests a local Git repository safely without executing any repository code."""
@@ -54,7 +85,10 @@ class RepositoryIngestion:
 
         repo_id = f"gh-{uuid.uuid4().hex[:8]}"
         target_dir = self.base_workdir / repo_id
-        target_dir.mkdir(parents=True, exist_ok=True)
+        # Let git create the destination itself; pre-creating it makes the clone
+        # depend on git's "existing but empty" check.
+        if target_dir.exists():
+            raise IngestionError(f"Clone destination already exists: {target_dir}")
 
         cmd = ["git", "clone", "--depth", "50"]
         if branch:

@@ -3,5 +3,17 @@ uvicorn>=0.28.0
 pydantic>=2.7.0
 langgraph>=0.1.0
 requests>=2.31.0
+python-dotenv>=1.0.0  # loads API keys from .env
+packaging>=23.0  # version parsing for rule-based dependency fixes
 pytest>=8.0.0
 httpx>=0.27.0
+
+# Security scanners
+zizmor>=1.0.0  # GitHub Actions workflow audit
+
+# Not pip-installable; install these binaries separately and put them on PATH,
+# otherwise Guardian falls back to its limited built-in heuristics:
+#   syft         (SBOM)                    https://github.com/anchore/syft
+#   grype        (dependency CVEs)         https://github.com/anchore/grype
+#   osv-scanner  (dependency CVEs via OSV) https://github.com/google/osv-scanner
+# Windows: scoop install syft grype osv-scanner   (the Dockerfile installs them on Linux)

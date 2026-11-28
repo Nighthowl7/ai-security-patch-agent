@@ -111,11 +111,13 @@ class SandboxRunner:
     def _apply_patch(self, target_dir: Path, patch_diff: str):
         """Applies unified diff patch safely inside isolated target directory."""
         patch_file = target_dir / "candidate_patch.diff"
-        patch_file.write_text(patch_diff, encoding="utf-8")
+        # Write exact bytes: text mode on Windows would turn "\n" into "\r\n" and
+        # patch would then rewrite line endings in the patched files.
+        patch_file.write_bytes(patch_diff.encode("utf-8"))
 
-        # Try git apply first, then fallback to patch
+        # --binary: compare and write bytes exactly (no CRLF conversion).
         res = subprocess.run(
-            ["patch", "-p1", "-i", "candidate_patch.diff"],
+            ["patch", "--binary", "-p1", "-i", "candidate_patch.diff"],
             cwd=target_dir,
             capture_output=True,
             text=True,
@@ -125,7 +127,8 @@ class SandboxRunner:
         patch_file.unlink(missing_ok=True)
 
         if res.returncode != 0:
-            raise SandboxError(f"Failed to apply patch in candidate sandbox: {res.stderr}")
+            detail = " ".join((res.stdout + res.stderr).split())[-400:]
+            raise SandboxError(f"Failed to apply patch in candidate sandbox: {detail}")
 
     def _run_stages(self, workspace: Path, test_command: str) -> List[StageOutcome]:
         if self.docker_available:
@@ -185,6 +188,10 @@ class SandboxRunner:
             "LANG": "en_US.UTF-8",
             "PYTHONPATH": str(workspace),
         }
+        if os.name == "nt":
+            # Not a secret: Windows needs SYSTEMROOT to load Winsock, without which
+            # importing asyncio (and therefore pytest plugins) fails with WinError 10106.
+            clean_env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
 
         # Check if python test file exists
         test_files = list(workspace.glob("**/test_*.py"))

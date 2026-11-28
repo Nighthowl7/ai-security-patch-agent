@@ -1,9 +1,13 @@
 """Modular scanner runner with unified findings normalization and diff awareness."""
 
 import re
+import shutil
+import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
+from guardian.core.repo_files import list_git_files
 from guardian.core.models import (
     Finding,
     FindingStatus,
@@ -18,6 +22,7 @@ from guardian.scanners.osv import OSVScanner
 from guardian.scanners.grype import GrypeScanner
 from guardian.scanners.zizmor import ZizmorScanner
 from guardian.risk.engine import RiskEngine
+from guardian.risk.threat_intel import ThreatIntelService
 from guardian.risk.policy import PolicyEngine
 
 
@@ -31,7 +36,7 @@ class ScannerRunner:
             GrypeScanner(),
             ZizmorScanner(),
         ]
-        self.risk_engine = RiskEngine()
+        self.risk_engine = RiskEngine(ThreatIntelService())
         self.policy_engine = PolicyEngine()
 
     def run_scan(
@@ -39,8 +44,56 @@ class ScannerRunner:
         repo_info: RepositoryInfo,
         base_findings: Optional[List[Finding]] = None,
     ) -> ScanReport:
-        repo_path = Path(repo_info.local_path)
         scan_id = f"scan-{repo_info.repo_id}-{int(time.time())}"
+        started_at = datetime.utcnow()
+        repo_path, scan_view = self._create_scan_view(Path(repo_info.local_path))
+        try:
+            return self._run_scan_on(repo_path, repo_info, scan_id, started_at, base_findings)
+        finally:
+            if scan_view is not None:
+                self._remove_scan_view(scan_view)
+
+    @staticmethod
+    def _remove_scan_view(path: Path, attempts: int = 5) -> None:
+        # On Windows a just-written directory can be briefly held open (e.g. by
+        # antivirus), making the final rmdir fail; retry instead of leaking it.
+        for attempt in range(attempts):
+            shutil.rmtree(path, ignore_errors=True)
+            if not path.exists():
+                return
+            time.sleep(0.1 * (attempt + 1))
+
+    def _create_scan_view(self, repo_path: Path) -> Tuple[Path, Optional[Path]]:
+        """Copies the non-ignored files into a temporary directory so every scanner
+        (CLI or fallback) skips .venv, node_modules, build output and anything else
+        .gitignore excludes. Returns (path_to_scan, temp_dir_to_delete)."""
+        files = list_git_files(repo_path)
+        if files is None:
+            return repo_path, None  # not a git repo: scan as-is
+
+        view = Path(tempfile.mkdtemp(prefix="guardian_scan_"))
+        root = repo_path.resolve()
+        for rel in files:
+            src = repo_path / rel
+            # Skip symlinks (may point outside the repo), deleted-but-tracked files
+            # and submodule entries (directories).
+            if src.is_symlink() or not src.is_file():
+                continue
+            if not src.resolve().is_relative_to(root):
+                continue
+            dest = view / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+        return view, view
+
+    def _run_scan_on(
+        self,
+        repo_path: Path,
+        repo_info: RepositoryInfo,
+        scan_id: str,
+        started_at: datetime,
+        base_findings: Optional[List[Finding]],
+    ) -> ScanReport:
         scanner_statuses: List[ScannerStatus] = []
         all_findings: List[Finding] = []
         all_sboms: List[SBOMReport] = []
@@ -50,11 +103,13 @@ class ScannerRunner:
             avail = scanner.is_available()
             version = scanner.get_version()
             err_msg = None
+            scanner.last_error = None
 
             try:
                 findings, sboms = scanner.scan(repo_path)
                 all_findings.extend(findings)
                 all_sboms.extend(sboms)
+                err_msg = scanner.last_error
             except Exception as e:
                 err_msg = str(e)
 
@@ -89,23 +144,37 @@ class ScannerRunner:
         return ScanReport(
             scan_id=scan_id,
             repo_info=repo_info,
-            completed_at=None,
+            started_at=started_at,
+            completed_at=datetime.utcnow(),
             scanner_statuses=scanner_statuses,
             sbom=merged_sbom,
             findings=ranked_findings,
             verdict=verdict,
             verdict_summary=verdict_summary,
+            threat_intel=self.risk_engine.last_summary,
         )
 
     def _deduplicate_findings(self, findings: List[Finding]) -> List[Finding]:
         seen: Dict[str, Finding] = {}
         for f in findings:
-            key = f"{f.package_name or ''}:{f.cve_id or f.id}:{f.file_path or ''}:{f.line_number or 0}"
+            if f.package_name and f.cve_id:
+                # A CVE in a given package version is one issue no matter how many
+                # files carry it (e.g. python.exe and pythonw.exe in the same env).
+                key = f"{f.package_name}:{f.package_version or ''}:{f.cve_id}"
+            else:
+                # Code/config findings are per location: two lines are two fixes.
+                key = f"{f.package_name or ''}:{f.cve_id or f.id}:{f.file_path or ''}:{f.line_number or 0}"
             if key not in seen:
                 seen[key] = f
             else:
-                # Merge evidence
-                seen[key].evidence.update(f.evidence)
+                # Merge evidence, keeping every location the issue was found at
+                kept = seen[key]
+                locations = kept.evidence.get("locations") or ([kept.file_path] if kept.file_path else [])
+                if f.file_path and f.file_path not in locations:
+                    locations.append(f.file_path)
+                kept.evidence.update(f.evidence)
+                if locations:
+                    kept.evidence["locations"] = locations
                 if not seen[key].cve_id and f.cve_id:
                     seen[key].cve_id = f.cve_id
                 if not seen[key].fixed_version and f.fixed_version:

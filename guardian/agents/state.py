@@ -15,6 +15,14 @@ class CaseStatus(str, enum.Enum):
     PATCH_GENERATED = "PATCH_GENERATED"
     GATEKEEPER_PASSED = "GATEKEEPER_PASSED"
     GATEKEEPER_FAILED = "GATEKEEPER_FAILED"
+    NO_FIX_AVAILABLE = "NO_FIX_AVAILABLE"  # e.g. no fixed version published
+    SKIPPED = "SKIPPED"  # e.g. needs an AI code change but no AI provider configured
+    FAILED = "FAILED"  # an AI call failed; status_reason has the error
+
+
+class CaseKind(str, enum.Enum):
+    DEPENDENCY = "dependency"  # fixed by a rule-based version upgrade
+    CODE = "code"  # needs a code/config change written by the AI
 
 
 class CaseItem(BaseModel):
@@ -22,7 +30,9 @@ class CaseItem(BaseModel):
     component_name: str
     findings: List[Finding]
     priority: float = 0.0
+    kind: CaseKind = CaseKind.CODE
     status: CaseStatus = CaseStatus.PENDING
+    status_reason: Optional[str] = None
 
 
 class InvestigationEvidence(BaseModel):
@@ -33,6 +43,7 @@ class InvestigationEvidence(BaseModel):
     evidence_snippets: List[Dict[str, Any]] = Field(default_factory=list)
     confidence: float = 0.8
     reasoning: str
+    source: str = "ai"  # "ai:<provider>:<model>"
 
 
 class VerificationReport(BaseModel):
@@ -52,6 +63,8 @@ class PatchProposal(BaseModel):
     modified_files: List[str]
     explanation: str
     potential_regressions: List[str] = Field(default_factory=list)
+    generated_by: str = "rules"  # "rules" (deterministic) or "ai:<provider>:<model>"
+    ai_reviewed: bool = False  # True only if the Investigator and Verifier AI steps ran
     verified: bool = False  # NEVER True before isolated sandbox execution
 
 
@@ -77,9 +90,39 @@ class AgentWorkflowState(BaseModel):
     gatekeeper_results: Dict[str, GatekeeperResult] = Field(default_factory=dict)
     retries_count: int = 0
     max_retries: int = 2
+    ai_enabled: bool = False
+    case_failed: bool = False  # set by a node when the current case cannot continue
     workflow_status: str = "PENDING"
-    model_used: str = "mock-model"
+    model_used: Optional[str] = None
     token_usage: Dict[str, int] = Field(
         default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     )
     logs: List[str] = Field(default_factory=list)
+
+
+# --- Shapes the AI must reply with (validated by LLMService) ---------------
+
+class InvestigatorReply(BaseModel):
+    vulnerable_symbol: Optional[str] = Field(None, description="Function, class or setting involved, if known")
+    root_cause: str = Field(min_length=1)
+    benign_alternatives_considered: List[str] = Field(
+        description="Strongest reasons this finding might be harmless or a false positive"
+    )
+    confidence: float = Field(ge=0.0, le=1.0)
+    reasoning: str = Field(min_length=1)
+
+
+class VerifierReply(BaseModel):
+    is_relevant: bool
+    evidence_quality_score: float = Field(ge=0.0, le=1.0)
+    challenged_claims: List[str] = Field(default_factory=list)
+    missed_risks: List[str] = Field(default_factory=list)
+    approved_for_fix: bool
+    review_summary: str = Field(min_length=1)
+
+
+class CodeFixReply(BaseModel):
+    diff_content: str = Field(min_length=1, description="Unified diff with a/ and b/ path prefixes")
+    modified_files: List[str] = Field(min_length=1, description="Repository-relative paths the diff changes")
+    explanation: str = Field(min_length=1)
+    potential_regressions: List[str] = Field(default_factory=list)
