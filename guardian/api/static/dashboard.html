@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Guardian AI Security Patch Agent</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+          boxShadow: {
+            card: '0 1px 2px 0 rgb(15 23 42 / 0.04), 0 1px 3px 0 rgb(15 23 42 / 0.06)',
+          },
+        },
+      },
+    };
+  </script>
+  <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+  <style>
+    body { -webkit-font-smoothing: antialiased; }
+    .diff-line { white-space: pre; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen font-sans">
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    /* ---------- Icons (inline SVG, stroke = currentColor) ---------- */
+    const Icon = ({ d, className = 'w-4 h-4' }) => (
+      <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {d}
+      </svg>
+    );
+    const icons = {
+      shield: <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" />,
+      repo: <><path d="M4 5a2 2 0 012-2h12v16H6a2 2 0 00-2 2V5z" /><path d="M4 19a2 2 0 012-2h12" /></>,
+      bug: <><path d="M8 8a4 4 0 118 0v6a4 4 0 11-8 0V8z" /><path d="M4 13h4M16 13h4M5 7l3 2M19 7l-3 2M5 19l3-2M19 19l-3-2" /></>,
+      box: <><path d="M21 8l-9-5-9 5 9 5 9-5z" /><path d="M3 8v8l9 5 9-5V8" /><path d="M12 13v8" /></>,
+      cpu: <><rect x="6" y="6" width="12" height="12" rx="2" /><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" /></>,
+      list: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
+      plus: <path d="M12 5v14M5 12h14" />,
+      play: <path d="M7 5l12 7-12 7V5z" />,
+      trash: <><path d="M4 7h16M10 11v6M14 11v6" /><path d="M6 7l1 13h10l1-13M9 7V4h6v3" /></>,
+      branch: <><circle cx="6" cy="6" r="2" /><circle cx="6" cy="18" r="2" /><circle cx="18" cy="8" r="2" /><path d="M6 8v8M18 10c0 4-6 3-10 6" /></>,
+      folder: <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />,
+      check: <path d="M5 12l5 5L20 7" />,
+      x: <path d="M6 6l12 12M18 6L6 18" />,
+      alert: <><path d="M12 3l10 18H2L12 3z" /><path d="M12 10v4M12 18h.01" /></>,
+      spark: <path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6" />,
+    };
+
+    const Spinner = ({ className = 'w-4 h-4' }) => (
+      <svg className={`animate-spin ${className}`} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" className="opacity-20" />
+        <path d="M22 12a10 10 0 00-10-10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+      </svg>
+    );
+
+    /* ---------- Small building blocks ---------- */
+    const Card = ({ children, className = '' }) => (
+      <div className={`bg-white border border-slate-200 rounded-xl shadow-card ${className}`}>{children}</div>
+    );
+
+    const SectionHeader = ({ title, subtitle, children }) => (
+      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 mb-4">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
+          {subtitle && <p className="text-sm text-slate-500 mt-0.5">{subtitle}</p>}
+        </div>
+        {children && <div className="flex flex-wrap items-center gap-3">{children}</div>}
+      </div>
+    );
+
+    const EmptyState = ({ icon, title, hint }) => (
+      <div className="py-14 px-6 text-center">
+        <div className="mx-auto w-11 h-11 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mb-3">
+          <Icon d={icon} className="w-5 h-5" />
+        </div>
+        <p className="text-sm font-medium text-slate-700">{title}</p>
+        {hint && <p className="text-sm text-slate-500 mt-1">{hint}</p>}
+      </div>
+    );
+
+    const Badge = ({ tone = 'slate', children, className = '' }) => {
+      const tones = {
+        slate: 'bg-slate-100 text-slate-700 ring-slate-200',
+        red: 'bg-red-50 text-red-700 ring-red-200',
+        orange: 'bg-orange-50 text-orange-700 ring-orange-200',
+        amber: 'bg-amber-50 text-amber-700 ring-amber-200',
+        blue: 'bg-blue-50 text-blue-700 ring-blue-200',
+        green: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+        indigo: 'bg-indigo-50 text-indigo-700 ring-indigo-200',
+      };
+      return (
+        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium ring-1 ring-inset whitespace-nowrap ${tones[tone]} ${className}`}>
+          {children}
+        </span>
+      );
+    };
+
+    const severityTone = (s) => ({ CRITICAL: 'red', HIGH: 'orange', MEDIUM: 'amber', LOW: 'blue' }[s] || 'slate');
+    const verdictTone = (v) => ({ BLOCK: 'red', REVIEW: 'amber', ALLOW: 'green' }[v] || 'slate');
+
+    const btn = {
+      primary: 'inline-flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm px-4 py-2 rounded-lg shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
+      secondary: 'inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-700 font-medium text-sm px-4 py-2 rounded-lg border border-slate-300 shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
+      danger: 'inline-flex items-center justify-center gap-2 bg-white hover:bg-red-50 text-red-600 font-medium text-sm px-3 py-2 rounded-lg border border-slate-300 hover:border-red-300 shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2',
+    };
+    const inputCls = 'bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 placeholder-slate-400 shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 transition';
+    const thCls = 'px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500';
+    const tdCls = 'px-4 py-3 align-top';
+
+    const RiskMeter = ({ score }) => {
+      const v = Math.max(0, Math.min(100, Number(score) || 0));
+      const color = v >= 70 ? 'bg-red-500' : v >= 40 ? 'bg-orange-400' : v >= 20 ? 'bg-amber-400' : 'bg-emerald-500';
+      return (
+        <div className="flex items-center gap-2 min-w-[120px]">
+          <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+            <div className={`h-full rounded-full ${color}`} style={{ width: `${v}%` }} />
+          </div>
+          <span className="text-sm font-semibold text-slate-900 tabular-nums w-9 text-right">{Math.round(v)}</span>
+        </div>
+      );
+    };
+
+    const StatCard = ({ label, value, tone }) => {
+      const accent = { red: 'text-red-600', orange: 'text-orange-600', amber: 'text-amber-600', green: 'text-emerald-600', slate: 'text-slate-900' }[tone || 'slate'];
+      return (
+        <Card className="px-5 py-4">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">{label}</p>
+          <p className={`mt-1 text-2xl font-semibold tabular-nums ${accent}`}>{value}</p>
+        </Card>
+      );
+    };
+
+    const DiffView = ({ diff }) => {
+      const lines = (diff || '').split('\n');
+      return (
+        <div className="rounded-lg border border-slate-200 overflow-hidden">
+          <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">Unified diff</div>
+          <div className="overflow-x-auto bg-white">
+            <div className="font-mono text-xs leading-5 min-w-max py-1">
+              {lines.map((ln, i) => {
+                let cls = 'text-slate-700';
+                if (ln.startsWith('+++') || ln.startsWith('---')) cls = 'text-slate-500 font-medium';
+                else if (ln.startsWith('@@')) cls = 'bg-indigo-50 text-indigo-700';
+                else if (ln.startsWith('+')) cls = 'bg-emerald-50 text-emerald-800';
+                else if (ln.startsWith('-')) cls = 'bg-red-50 text-red-800';
+                return <div key={i} className={`diff-line px-4 ${cls}`}>{ln || ' '}</div>;
+              })}
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    /* ---------- App ---------- */
+    function App() {
+      const [tab, setTab] = useState('repositories');
+      const [repos, setRepos] = useState([]);
+      const [currentScan, setCurrentScan] = useState(null);
+      const [agentResult, setAgentResult] = useState(null);
+      const [aiStatus, setAiStatus] = useState(null);
+      const [useAi, setUseAi] = useState(true);
+      const [audit, setAudit] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [statusMessage, setStatusMessage] = useState('');
+      const [sourceType, setSourceType] = useState('AUTO');
+      const [inputPath, setInputPath] = useState('');
+      const [filterSev, setFilterSev] = useState('ALL');
+
+      const refreshRepos = async () => {
+        try {
+          const res = await fetch('/api/repositories');
+          const data = await res.json();
+          setRepos(data);
+        } catch(e) {}
+      };
+
+      const refreshAudit = async () => {
+        try {
+          const res = await fetch('/api/audit');
+          const data = await res.json();
+          setAudit(data);
+        } catch(e) {}
+      };
+
+      useEffect(() => {
+        refreshRepos();
+        refreshAudit();
+        fetch('/api/ai/status').then(r => r.json()).then(setAiStatus).catch(() => {});
+      }, []);
+
+      const handleAddRepo = async () => {
+        const trimmed = inputPath.trim();
+        if (!trimmed) {
+          alert('Please enter a repository URL or local path.');
+          return;
+        }
+        setLoading(true);
+        setStatusMessage('Ingesting repository (cloning if remote GitHub repository)...');
+        try {
+          const res = await fetch('/api/repositories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source_type: sourceType, path_or_url: trimmed })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            alert('Failed to add repository: ' + (data.detail || JSON.stringify(data)));
+          } else {
+            await refreshRepos();
+            await refreshAudit();
+            setInputPath('');
+          }
+        } catch (e) {
+          alert('Failed to add repository: ' + e);
+        }
+        setLoading(false);
+        setStatusMessage('');
+      };
+
+      const handleScan = async (repoId) => {
+        setLoading(true);
+        setStatusMessage('Running security scanners...');
+        try {
+          const res = await fetch(`/api/scans?repo_id=${repoId}`, { method: 'POST' });
+          const scan = await res.json();
+          setCurrentScan(scan);
+          setTab('findings');
+          await refreshAudit();
+        } catch(e) {
+          alert('Scan failed: ' + e);
+        }
+        setLoading(false);
+        setStatusMessage('');
+      };
+
+      const handleDeleteRepo = async (repo) => {
+        const note = repo.source_type === 'LOCAL'
+          ? 'Your local folder will not be touched.'
+          : 'Guardian\'s downloaded copy will be deleted.';
+        if (!confirm(`Remove "${repo.name}" and all its scans from Guardian?\n${note}`)) return;
+        setLoading(true);
+        try {
+          const res = await fetch(`/api/repositories/${encodeURIComponent(repo.repo_id)}`, { method: 'DELETE' });
+          if (!res.ok) {
+            const data = await res.json();
+            alert('Failed to delete repository: ' + (data.detail || JSON.stringify(data)));
+          } else {
+            if (currentScan?.repo_info?.repo_id === repo.repo_id) {
+              setCurrentScan(null);
+              setAgentResult(null);
+            }
+            await refreshRepos();
+            await refreshAudit();
+          }
+        } catch (e) {
+          alert('Failed to delete repository: ' + e);
+        }
+        setLoading(false);
+      };
+
+      const handleRunAgents = async () => {
+        if (!currentScan) return;
+        const withAi = useAi && aiStatus?.configured;
+        setLoading(true);
+        setStatusMessage(withAi
+          ? 'Running agents with real AI (each AI step can take up to a minute)...'
+          : 'Running rule-based fixes (AI off)...');
+        try {
+          const res = await fetch(`/api/agents/run?scan_id=${currentScan.scan_id}&use_ai=${withAi ? 'true' : 'false'}`, { method: 'POST' });
+          const data = await res.json();
+          if (!res.ok) {
+            alert('Agent run failed: ' + (data.detail || JSON.stringify(data)));
+          } else {
+            setAgentResult(data);
+            setTab('agents');
+            await refreshAudit();
+          }
+        } catch(e) {
+          alert('Agent run failed: ' + e);
+        }
+        setLoading(false);
+        setStatusMessage('');
+      };
+
+      const kevLabel = (f) => {
+        const ti = f.evidence?.threat_intel;
+        if (f.kev_status) return <Badge tone="red"><Icon d={icons.alert} className="w-3 h-3" />Exploited</Badge>;
+        if (!f.cve_id) return <span className="text-slate-400">—</span>;
+        if (!ti || ti.kev === null) return <span className="text-slate-400" title="CISA KEV data unavailable">Unknown</span>;
+        return <span className="text-slate-600">No</span>;
+      };
+
+      const statusTone = (st) => ({
+        GATEKEEPER_PASSED: 'green', GATEKEEPER_FAILED: 'red', FAILED: 'red',
+        REJECTED: 'amber', NO_FIX_AVAILABLE: 'amber', SKIPPED: 'slate',
+      }[st] || 'indigo');
+
+      const findings = currentScan?.findings || [];
+      const filteredFindings = findings.filter(f => filterSev === 'ALL' || f.severity === filterSev);
+      const sevCount = (s) => findings.filter(f => f.severity === s).length;
+
+      const tabs = [
+        { id: 'repositories', label: 'Repositories', icon: icons.repo, count: repos.length },
+        { id: 'findings', label: 'Findings', icon: icons.bug, count: currentScan ? findings.length : null },
+        { id: 'sbom', label: 'SBOM', icon: icons.box, count: currentScan?.sbom?.components?.length ?? null },
+        { id: 'agents', label: 'Agents', icon: icons.cpu, count: agentResult ? (agentResult.cases || []).length : null },
+        { id: 'audit', label: 'Audit', icon: icons.list, count: null },
+      ];
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          {/* ---------- Header ---------- */}
+          <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6">
+              <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-sm shrink-0">
+                    <Icon d={icons.shield} className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h1 className="text-base sm:text-lg font-semibold text-slate-900 leading-tight truncate">Guardian AI Security Patch Agent</h1>
+                    <p className="text-xs text-slate-500 truncate">Contextual risk engine · Multi-role LangGraph pipeline · Isolated verification gate</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-full pl-2.5 pr-3 py-1">
+                    <span className={`w-2 h-2 rounded-full ${aiStatus?.configured ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+                    {aiStatus?.configured
+                      ? <span>AI: {aiStatus.providers.map(p => `${p.name} (${p.model})`).join(', ')}</span>
+                      : <span>AI not configured</span>}
+                  </div>
+                  {currentScan && (
+                    <div className="flex items-center gap-2 pl-3 border-l border-slate-200">
+                      <span className="text-xs font-medium uppercase tracking-wide text-slate-500">Verdict</span>
+                      <Badge tone={verdictTone(currentScan.verdict)} className="text-sm px-2.5 py-1 font-semibold">{currentScan.verdict}</Badge>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <nav className="flex gap-1 -mb-px overflow-x-auto" aria-label="Sections">
+                {tabs.map(t => (
+                  <button
+                    key={t.id}
+                    onClick={() => setTab(t.id)}
+                    className={`flex items-center gap-2 px-3 py-3 text-sm font-medium border-b-2 whitespace-nowrap transition ${
+                      tab === t.id
+                        ? 'border-indigo-600 text-indigo-600'
+                        : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
+                    }`}
+                  >
+                    <Icon d={t.icon} />
+                    {t.label}
+                    {t.count !== null && (
+                      <span className={`text-xs rounded-full px-1.5 py-0.5 tabular-nums ${tab === t.id ? 'bg-indigo-50 text-indigo-600' : 'bg-slate-100 text-slate-500'}`}>{t.count}</span>
+                    )}
+                  </button>
+                ))}
+              </nav>
+            </div>
+          </header>
+
+          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8">
+            {loading && (
+              <div className="flex items-center gap-3 mb-6 px-4 py-3 rounded-lg bg-indigo-50 border border-indigo-100 text-sm text-indigo-800">
+                <Spinner className="w-4 h-4 text-indigo-600" />
+                {statusMessage || 'Processing request safely...'}
+              </div>
+            )}
+
+            {/* ---------- Repositories ---------- */}
+            {tab === 'repositories' && (
+              <div className="space-y-8">
+                <Card className="p-6">
+                  <h2 className="text-base font-semibold text-slate-900">Add a repository</h2>
+                  <p className="text-sm text-slate-500 mt-1 mb-4">
+                    Paste a GitHub repository URL (e.g. <code className="font-mono text-xs bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">https://github.com/we45/Vulnerable-Flask-App</code>), a local directory path, or a ZIP path.
+                  </p>
+                  <div className="flex flex-col md:flex-row gap-3">
+                    <select
+                      value={sourceType}
+                      onChange={(e) => setSourceType(e.target.value)}
+                      className={`${inputCls} md:w-44`}
+                    >
+                      <option value="AUTO">Auto detect</option>
+                      <option value="GITHUB">GitHub URL</option>
+                      <option value="LOCAL">Local folder</option>
+                      <option value="ZIP">ZIP archive</option>
+                    </select>
+                    <input
+                      type="text"
+                      placeholder={
+                        sourceType === 'GITHUB' ? "https://github.com/owner/repo" :
+                        sourceType === 'LOCAL' ? "/absolute/path/to/repo" :
+                        sourceType === 'ZIP' ? "/path/to/archive.zip" :
+                        "GitHub URL or local path"
+                      }
+                      value={inputPath}
+                      onChange={(e) => setInputPath(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' && !loading) handleAddRepo(); }}
+                      className={`${inputCls} flex-1 font-mono`}
+                    />
+                    <button onClick={handleAddRepo} disabled={loading} className={btn.primary}>
+                      <Icon d={icons.plus} />
+                      {loading ? 'Adding...' : 'Add repository'}
+                    </button>
+                  </div>
+                </Card>
+
+                <div>
+                  <SectionHeader title="Repositories" subtitle="Ingested sources available for scanning." />
+                  <Card className="overflow-hidden">
+                    {repos.length === 0 ? (
+                      <EmptyState icon={icons.repo} title="No repositories yet" hint="Add a GitHub URL or local path above to get started." />
+                    ) : (
+                      <ul className="divide-y divide-slate-100">
+                        {repos.map(r => (
+                          <li key={r.repo_id} className="flex flex-col md:flex-row md:items-center justify-between gap-4 px-5 py-4 hover:bg-slate-50/70 transition">
+                            <div className="flex items-start gap-3 min-w-0">
+                              <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
+                                <Icon d={icons.repo} />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <h3 className="font-semibold text-slate-900">{r.name}</h3>
+                                  {r.source_type && <Badge>{r.source_type}</Badge>}
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+                                  <span className="flex items-center gap-1 min-w-0">
+                                    <Icon d={icons.folder} className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="font-mono truncate max-w-[28rem]" title={r.local_path}>{r.local_path}</span>
+                                  </span>
+                                  {r.head_commit_sha && (
+                                    <span className="flex items-center gap-1">
+                                      <Icon d={icons.branch} className="w-3.5 h-3.5" />
+                                      <span className="font-mono">{r.head_commit_sha.slice(0, 8)}</span>
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex gap-2 shrink-0">
+                              <button onClick={() => handleScan(r.repo_id)} disabled={loading} className={btn.primary}>
+                                <Icon d={icons.play} />
+                                Run security scan
+                              </button>
+                              <button onClick={() => handleDeleteRepo(r)} disabled={loading} className={btn.danger} title="Delete repository">
+                                <Icon d={icons.trash} />
+                                Delete
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </Card>
+                </div>
+              </div>
+            )}
+
+            {/* ---------- Findings ---------- */}
+            {tab === 'findings' && (
+              <div className="space-y-6">
+                {currentScan && (
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+                    <StatCard label="Total findings" value={findings.length} />
+                    <StatCard label="Critical" value={sevCount('CRITICAL')} tone="red" />
+                    <StatCard label="High" value={sevCount('HIGH')} tone="orange" />
+                    <StatCard label="Medium" value={sevCount('MEDIUM')} tone="amber" />
+                    <StatCard label="Low" value={sevCount('LOW')} />
+                  </div>
+                )}
+
+                <div>
+                  <SectionHeader
+                    title="Security findings"
+                    subtitle={currentScan
+                      ? (currentScan.verdict_summary || `${currentScan.repo_info?.name || 'Repository'} · ${filteredFindings.length} shown`)
+                      : 'Run a scan from the Repositories tab to see findings.'}
+                  >
+                    <select value={filterSev} onChange={(e) => setFilterSev(e.target.value)} className={inputCls}>
+                      <option value="ALL">All severities</option>
+                      <option value="CRITICAL">Critical</option>
+                      <option value="HIGH">High</option>
+                      <option value="MEDIUM">Medium</option>
+                      <option value="LOW">Low</option>
+                    </select>
+                    {currentScan && (
+                      <>
+                        <label
+                          className={`flex items-center gap-2 text-sm text-slate-700 select-none ${aiStatus?.configured ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'}`}
+                          title={aiStatus?.configured ? '' : 'AI not configured (rule-based fixes only)'}
+                        >
+                          <input
+                            type="checkbox"
+                            className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                            checked={useAi && !!aiStatus?.configured}
+                            disabled={!aiStatus?.configured}
+                            onChange={e => setUseAi(e.target.checked)}
+                          />
+                          Use AI
+                        </label>
+                        <button onClick={handleRunAgents} disabled={loading} className={btn.primary}>
+                          <Icon d={icons.spark} />
+                          Run patch pipeline
+                        </button>
+                      </>
+                    )}
+                  </SectionHeader>
+
+                  <Card className="overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 border-b border-slate-200">
+                          <tr>
+                            <th className={thCls}>ID / CVE</th>
+                            <th className={thCls}>Severity</th>
+                            <th className={thCls}>Component</th>
+                            <th className={thCls}>Risk score</th>
+                            <th className={thCls}>KEV</th>
+                            <th className={thCls}>Exposure</th>
+                            <th className={thCls}>Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredFindings.map(f => (
+                            <tr key={f.id} className="hover:bg-slate-50/70 transition">
+                              <td className={tdCls}>
+                                <div className="font-mono text-xs font-medium text-indigo-700">{f.cve_id || f.id}</div>
+                                {f.title && <div className="text-xs text-slate-500 mt-0.5 max-w-xs truncate" title={f.title}>{f.title}</div>}
+                              </td>
+                              <td className={tdCls}><Badge tone={severityTone(f.severity)} className="font-semibold">{f.severity}</Badge></td>
+                              <td className={tdCls}>
+                                <div className="font-medium text-slate-900">{f.package_name || '—'}</div>
+                                {f.package_version && <div className="text-xs text-slate-500 font-mono">{f.package_version}</div>}
+                              </td>
+                              <td className={tdCls}><RiskMeter score={f.contextual_risk_score} /></td>
+                              <td className={tdCls}>{kevLabel(f)}</td>
+                              <td className={`${tdCls} capitalize text-slate-600`}>{f.dependency_exposure}</td>
+                              <td className={tdCls}><Badge>{f.finding_status}</Badge></td>
+                            </tr>
+                          ))}
+                          {filteredFindings.length === 0 && (
+                            <tr><td colSpan="7">
+                              <EmptyState
+                                icon={icons.bug}
+                                title={currentScan ? 'No findings match this filter' : 'No scan has been run'}
+                                hint={currentScan ? 'Try a different severity filter.' : 'Pick a repository and click “Run security scan”.'}
+                              />
+                            </td></tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </Card>
+                </div>
+              </div>
+            )}
+
+            {/* ---------- SBOM ---------- */}
+            {tab === 'sbom' && (
+              <div>
+                <SectionHeader
+                  title="Software Bill of Materials"
+                  subtitle={`Generated by ${currentScan?.sbom?.tool || 'Syft'} · ${currentScan?.sbom?.components?.length || 0} components`}
+                />
+                <Card className="overflow-hidden">
+                  {currentScan?.sbom?.components?.length ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 border-b border-slate-200">
+                          <tr>
+                            <th className={thCls}>Component</th>
+                            <th className={thCls}>Version</th>
+                            <th className={thCls}>Package URL</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {currentScan.sbom.components.map((c, i) => (
+                            <tr key={i} className="hover:bg-slate-50/70 transition">
+                              <td className={`${tdCls} font-medium text-slate-900`}>{c.name}</td>
+                              <td className={`${tdCls} font-mono text-xs text-slate-700`}>{c.version}</td>
+                              <td className={`${tdCls} font-mono text-xs text-slate-500 max-w-md truncate`} title={c.purl}>{c.purl || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <EmptyState icon={icons.box} title="No SBOM available" hint="Run a security scan to generate the component inventory." />
+                  )}
+                </Card>
+              </div>
+            )}
+
+            {/* ---------- Agents ---------- */}
+            {tab === 'agents' && (
+              <div>
+                <SectionHeader
+                  title="Agent workflow & generated patches"
+                  subtitle={agentResult
+                    ? (agentResult.ai_enabled
+                        ? `AI: ${agentResult.model_used || 'no successful AI call'} · ${agentResult.token_usage?.total_tokens ?? 0} tokens`
+                        : 'AI was not used for this run: dependency cases got rule-based fixes; code cases were skipped.')
+                    : null}
+                />
+                {agentResult ? (
+                  <div className="space-y-6">
+                    <Card className="overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead className="bg-slate-50 border-b border-slate-200">
+                            <tr>
+                              <th className={thCls}>Case</th>
+                              <th className={thCls}>Type</th>
+                              <th className={thCls}>Status</th>
+                              <th className={thCls}>Reason</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {(agentResult.cases || []).map(c => (
+                              <tr key={c.case_id} className="hover:bg-slate-50/70 transition">
+                                <td className={`${tdCls} font-mono text-xs text-slate-900`}>{c.case_id}</td>
+                                <td className={`${tdCls} capitalize text-slate-700`}>{c.kind}</td>
+                                <td className={tdCls}><Badge tone={statusTone(c.status)} className="font-semibold">{c.status}</Badge></td>
+                                <td className={`${tdCls} text-xs text-slate-500`}>{c.status_reason || '—'}</td>
+                              </tr>
+                            ))}
+                            {(agentResult.cases || []).length === 0 && (
+                              <tr><td colSpan="4"><EmptyState icon={icons.cpu} title="No cases were created" /></td></tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </Card>
+
+                    {Object.entries(agentResult.patches || {}).map(([cid, patch]) => {
+                      const gk = agentResult.gatekeeper_results?.[cid];
+                      return (
+                        <Card key={cid} className="overflow-hidden">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-6 py-4 border-b border-slate-100">
+                            <div className="min-w-0">
+                              <h3 className="text-base font-semibold text-slate-900 font-mono">{cid}</h3>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                                <Badge tone={patch.generated_by === 'rules' ? 'slate' : 'indigo'}>
+                                  {patch.generated_by === 'rules' ? 'Rules (scanner advisory data)' : patch.generated_by}
+                                </Badge>
+                                <Badge tone={patch.ai_reviewed ? 'green' : 'slate'}>
+                                  {patch.ai_reviewed ? 'AI-reviewed' : 'Not AI-reviewed'}
+                                </Badge>
+                              </div>
+                              <p className="text-xs text-slate-400 font-mono mt-2 break-all">SHA-256 {patch.patch_hash}</p>
+                            </div>
+                            {gk?.passed
+                              ? <Badge tone="green" className="text-sm px-2.5 py-1 font-semibold"><Icon d={icons.check} className="w-3.5 h-3.5" />Gatekeeper passed</Badge>
+                              : <Badge tone="red" className="text-sm px-2.5 py-1 font-semibold"><Icon d={icons.x} className="w-3.5 h-3.5" />Gatekeeper rejected</Badge>}
+                          </div>
+                          <div className="px-6 py-5 space-y-4">
+                            {patch.explanation && <p className="text-sm text-slate-700 leading-relaxed">{patch.explanation}</p>}
+                            {gk && !gk.passed && gk.violations?.length > 0 && (
+                              <div className="rounded-lg bg-red-50 border border-red-100 px-4 py-3">
+                                <p className="text-xs font-semibold text-red-800 mb-1">Violations</p>
+                                <ul className="text-xs text-red-700 list-disc ml-5 space-y-0.5">{gk.violations.map((v, i) => <li key={i}>{v}</li>)}</ul>
+                              </div>
+                            )}
+                            {patch.potential_regressions?.length > 0 && (
+                              <div className="rounded-lg bg-amber-50 border border-amber-100 px-4 py-3">
+                                <p className="text-xs font-semibold text-amber-800 mb-1">Potential regressions</p>
+                                <ul className="text-xs text-amber-700 list-disc ml-5 space-y-0.5">{patch.potential_regressions.map((r, i) => <li key={i}>{r}</li>)}</ul>
+                              </div>
+                            )}
+                            <DiffView diff={patch.diff_content} />
+                          </div>
+                        </Card>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <Card>
+                    <EmptyState icon={icons.cpu} title="No pipeline results yet" hint="Run the patch pipeline from the Findings tab." />
+                  </Card>
+                )}
+              </div>
+            )}
+
+            {/* ---------- Audit ---------- */}
+            {tab === 'audit' && (
+              <div>
+                <SectionHeader title="Audit log" subtitle="Tamper-evident, hash-chained record of every lifecycle event." />
+                <Card className="overflow-hidden">
+                  {audit.length === 0 ? (
+                    <EmptyState icon={icons.list} title="No audit events yet" />
+                  ) : (
+                    <ul className="divide-y divide-slate-100">
+                      {audit.slice().reverse().map((ev, i) => (
+                        <li key={ev.event_id ?? i} className="px-5 py-4 hover:bg-slate-50/70 transition">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <Badge tone="indigo" className="font-semibold font-mono">{ev.event_type}</Badge>
+                            {ev.timestamp && <span className="text-xs text-slate-500 tabular-nums">{ev.timestamp}</span>}
+                            {ev.event_hash && <span className="text-xs text-slate-400 font-mono" title={ev.event_hash}>#{String(ev.event_hash).slice(0, 12)}</span>}
+                          </div>
+                          <pre className="mt-2 text-xs font-mono text-slate-600 bg-slate-50 border border-slate-100 rounded-md px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all">{JSON.stringify(ev.payload ?? ev, null, 2)}</pre>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Card>
+              </div>
+            )}
+          </main>
+
+          <footer className="border-t border-slate-200 bg-white">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 text-xs text-slate-500 flex flex-wrap justify-between gap-2">
+              <span>Guardian · patches are never merged or deployed automatically</span>
+              <span>Human approval required for every change</span>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>

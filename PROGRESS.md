@@ -2,6 +2,29 @@
 
 ## 0. Change Log (latest first)
 
+### 2026-11-28 — Dashboard redesign (light theme)
+- `guardian/api/static/dashboard.html` restyled from the dark slate theme to a
+  white/light professional theme: white header with shield logo, AI-status pill
+  and verdict badge; tab bar with icons and counts; white cards with subtle
+  borders; Inter / JetBrains Mono fonts.
+- Findings: summary cards (total / critical / high / medium / low), risk-score
+  bar, finding title and package version shown, softer severity badges.
+- SBOM shown as a table; patch diffs colour added/removed/hunk lines; audit
+  events show type, timestamp, short hash and formatted payload.
+- Empty states for every view; Enter key adds a repository; emojis replaced by
+  inline SVG icons. React/Babel CDN versions pinned (18.3.1 / 7.24.7); JSX now
+  uses `className`/`colSpan` and `createRoot`.
+- Same API calls and behaviour as before; no backend changes.
+
+### 2026-11-28 — Dashboard moved to a static file
+- The dashboard HTML (React + Tailwind SPA) now lives in
+  `guardian/api/static/dashboard.html`. Before, it was a ~450-line inline string
+  in `guardian/api/app.py`. `serve_dashboard()` reads the file on each request
+  (`/` and `/dashboard`). The content is the same as the committed inline
+  version, extracted with `ast` so it is byte-for-byte what was served before.
+- Fixes HTTP 500 on `/`: `app.py` had already been changed to read the file,
+  but the file did not exist.
+
 ### 2026-11-28 — Phase 1 of IMPROVEMENT_PLAN.txt: remove all mocks (complete)
 Goal: every claim in the README is true; no mock AI, no hard-coded exploit data.
 Decisions: DeepSeek + Gemini supported; the configured `.env` uses **Gemini only**
